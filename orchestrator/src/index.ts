@@ -1,21 +1,32 @@
+import { config } from "dotenv";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import cors from "cors";
 import express from "express";
 import type { Mission } from "@authorityos/shared";
 import { eventBus } from "./eventBus.js";
+
+// Load secrets so the real adapters (e.g. Claude ReasoningPort) see their keys.
+// orchestrator/.env takes precedence; repo-root .env (the spikes' source of
+// truth) fills any gaps. dotenv never overrides already-set process env vars.
+const _envDir = dirname(fileURLToPath(import.meta.url));
+config({ path: resolve(_envDir, "../.env") });
+config({ path: resolve(_envDir, "../../.env") });
 import { store } from "./store.js";
-import { createMockPorts } from "./adapters/mock/index.js";
+import { createPorts } from "./adapters/index.js";
 import { OrchestrationEngine, SequentialIds, SystemClock } from "./engine/index.js";
 import { oneShotWebhookHandler } from "./webhooks/oneshot.js";
 
 const PORT = Number(process.env.ORCHESTRATOR_PORT ?? 4000);
 
-// The orchestration engine, wired with the (clearly-MOCKED) port adapters.
-// Real Venice / ERC-7710+1Shot / x402 adapters drop in here on Days 3–5 —
-// nothing else in this file changes. See adapters/mock + ports.
+// The orchestration engine, wired via createPorts(): the ReasoningPort is REAL
+// (Claude, when ANTHROPIC_API_KEY / REASONING_PROVIDER=claude is set); the
+// on-chain ports remain MOCKED until Days 3 & 5. Selection is env-driven, so
+// swapping in Venice before the demo never touches this file. See adapters/.
 const engine = new OrchestrationEngine({
   store,
   events: eventBus,
-  ports: createMockPorts(),
+  ports: createPorts(),
   clock: new SystemClock(),
   ids: new SequentialIds(),
 });
