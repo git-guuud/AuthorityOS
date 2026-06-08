@@ -14,7 +14,20 @@ const STATUS_LABEL: Record<Mission["status"], string> = {
   failed: "Failed",
 };
 
-export function MissionPanel({ mission }: { mission: Mission | null }) {
+export interface MissionStats {
+  /** Total spent across the institution, smallest token unit (USDC 6dp). */
+  spent: string;
+  agentCount: number;
+  capabilityCount: number;
+}
+
+export function MissionPanel({
+  mission,
+  stats,
+}: {
+  mission: Mission | null;
+  stats: MissionStats;
+}) {
   const { address, isConnected } = useAccount();
   const [goal, setGoal] = useState(
     "Research the 2026 NFT gaming market and draft a launch brief.",
@@ -105,6 +118,26 @@ export function MissionPanel({ mission }: { mission: Mission | null }) {
             <span className="font-mono text-slate-300">
               {(Number(mission.budget) / 1e6).toFixed(2)} USDC
             </span>
+          </div>
+          <div className="mt-1.5 flex items-center justify-between">
+            <span className="text-slate-400">Spent</span>
+            <span className="font-mono text-spend">
+              {(Number(stats.spent) / 1e6).toFixed(2)} USDC
+            </span>
+          </div>
+          <div className="mt-2 grid grid-cols-2 gap-2 border-t border-edge pt-2">
+            <div className="flex flex-col">
+              <span className="font-mono text-base text-slate-200">
+                {stats.agentCount}
+              </span>
+              <span className="text-[10px] text-slate-500">agents</span>
+            </div>
+            <div className="flex flex-col">
+              <span className="font-mono text-base text-slate-200">
+                {stats.capabilityCount}
+              </span>
+              <span className="text-[10px] text-slate-500">capabilities</span>
+            </div>
           </div>
         </div>
       )}

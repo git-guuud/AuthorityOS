@@ -1,12 +1,37 @@
 "use client";
 
+import { useMemo } from "react";
 import { AuthorityGraph } from "@/components/AuthorityGraph";
 import { ConnectWallet } from "@/components/ConnectWallet";
 import { MissionPanel } from "@/components/MissionPanel";
 import { useAuthorityGraph } from "@/lib/useAuthorityGraph";
 
 export default function Home() {
-  const { mission, agents, delegations, connected } = useAuthorityGraph();
+  const {
+    mission,
+    agents,
+    delegations,
+    capabilities,
+    transactions,
+    lastSpend,
+    connected,
+  } = useAuthorityGraph();
+
+  // Live mission aggregates. Spend only ever lands on the buying agent's
+  // budget (x402 purchases), so summing every agent's `spent` is the true
+  // mission total with no double-counting against allocations.
+  const stats = useMemo(() => {
+    let spent = 0n;
+    for (const a of agents.values()) spent += BigInt(a.budget.spent);
+    const acquired = [...capabilities.values()].filter(
+      (c) => c.status === "acquired",
+    ).length;
+    return {
+      spent: spent.toString(),
+      agentCount: agents.size,
+      capabilityCount: acquired,
+    };
+  }, [agents, capabilities]);
 
   return (
     <main className="flex h-screen flex-col">
@@ -38,9 +63,15 @@ export default function Home() {
       </header>
 
       <div className="flex min-h-0 flex-1">
-        <MissionPanel mission={mission} />
+        <MissionPanel mission={mission} stats={stats} />
         <section className="relative min-w-0 flex-1">
-          <AuthorityGraph agents={agents} delegations={delegations} />
+          <AuthorityGraph
+            agents={agents}
+            delegations={delegations}
+            capabilities={capabilities}
+            transactions={transactions}
+            lastSpend={lastSpend}
+          />
         </section>
       </div>
     </main>

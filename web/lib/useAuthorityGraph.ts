@@ -4,15 +4,35 @@ import { useEffect, useRef, useState } from "react";
 import type {
   Agent,
   AuthorityEvent,
+  Capability,
   Delegation,
   Mission,
+  Transaction,
 } from "@authorityos/shared";
 import { ORCHESTRATOR_URL } from "./orchestrator";
+
+/**
+ * A transient "money just moved" signal. The graph watches this to pulse the
+ * delegation edge feeding the spending agent. Keyed by the event `seq` so each
+ * distinct spend re-triggers the animation even if the agent/amount repeats.
+ */
+export interface SpendPulse {
+  seq: number;
+  agentId: string;
+  amount: string;
+  reason: string;
+}
 
 export interface AuthorityGraphState {
   mission: Mission | null;
   agents: Map<string, Agent>;
   delegations: Map<string, Delegation>;
+  /** Capabilities acquired via x402, keyed by id (resolved by node panels). */
+  capabilities: Map<string, Capability>;
+  /** Relayed transactions, keyed by id (resolved by edge/node panels). */
+  transactions: Map<string, Transaction>;
+  /** Latest budget spend, drives the edge spend-pulse; null until first spend. */
+  lastSpend: SpendPulse | null;
   connected: boolean;
 }
 
@@ -20,6 +40,9 @@ const empty = (): AuthorityGraphState => ({
   mission: null,
   agents: new Map(),
   delegations: new Map(),
+  capabilities: new Map(),
+  transactions: new Map(),
+  lastSpend: null,
   connected: false,
 });
 
@@ -60,12 +83,27 @@ function reduce(
       if (d) delegations.set(d.id, { ...d, status: "revoked" });
       return { ...state, delegations };
     }
-    // capability / budget / transaction events don't change graph topology yet.
     case "capability.purchasing":
-    case "capability.acquired":
+    case "capability.acquired": {
+      const capabilities = new Map(state.capabilities);
+      capabilities.set(event.payload.id, event.payload);
+      return { ...state, capabilities };
+    }
     case "budget.spent":
-    case "transaction.updated":
-      return state;
+      return {
+        ...state,
+        lastSpend: {
+          seq: event.seq,
+          agentId: event.payload.agentId,
+          amount: event.payload.amount,
+          reason: event.payload.reason,
+        },
+      };
+    case "transaction.updated": {
+      const transactions = new Map(state.transactions);
+      transactions.set(event.payload.id, event.payload);
+      return { ...state, transactions };
+    }
     default: {
       // Exhaustiveness guard.
       const _never: never = event;

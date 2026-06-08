@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   Background,
   Controls,
@@ -8,13 +8,22 @@ import {
   type Edge,
   type Node,
 } from "@xyflow/react";
-import type { Agent, Delegation } from "@authorityos/shared";
+import type {
+  Agent,
+  Capability,
+  Delegation,
+  Transaction,
+} from "@authorityos/shared";
+import { GraphDetailPanel, type GraphSelection } from "./GraphDetailPanel";
+import type { SpendPulse } from "@/lib/useAuthorityGraph";
 
 const KIND_ACCENT: Record<Agent["kind"], string> = {
   root: "#34d399",
   manager: "#7c5cff",
   specialist: "#60a5fa",
 };
+
+const SPEND_COLOR = "#f59e0b"; // matches tailwind `spend`
 
 function depthOf(agent: Agent, byId: Map<string, Agent>): number {
   let depth = 0;
@@ -50,6 +59,7 @@ function layout(agents: Agent[]): Map<string, { x: number; y: number }> {
 function agentNode(
   agent: Agent,
   pos: { x: number; y: number },
+  selected: boolean,
 ): Node {
   const accent = KIND_ACCENT[agent.kind];
   const dim = agent.status === "revoked";
@@ -77,28 +87,41 @@ function agentNode(
       padding: "8px 12px",
       width: 170,
       fontSize: 12,
+      cursor: "pointer",
       opacity: dim ? 0.5 : 1,
-      boxShadow: dim ? "none" : `0 0 0 1px ${accent}22, 0 8px 24px #0008`,
+      boxShadow: selected
+        ? `0 0 0 2px ${accent}, 0 8px 24px #0008`
+        : dim
+          ? "none"
+          : `0 0 0 1px ${accent}22, 0 8px 24px #0008`,
     },
   };
 }
 
-function delegationEdge(d: Delegation): Edge {
+function delegationEdge(
+  d: Delegation,
+  selected: boolean,
+  pulsing: boolean,
+): Edge {
   const revoked = d.status === "revoked";
   const pending = d.status === "pending";
+  const stroke = pulsing ? SPEND_COLOR : revoked ? "#ef4444" : "#7c5cff";
   return {
     id: d.id,
     source: d.fromAgentId,
     target: d.toAgentId,
-    animated: pending,
+    animated: pending || pulsing,
     style: {
-      stroke: revoked ? "#ef4444" : "#7c5cff",
-      strokeWidth: 1.5,
+      stroke,
+      strokeWidth: pulsing ? 3 : selected ? 2.5 : 1.5,
       strokeDasharray: revoked ? "4 4" : undefined,
       opacity: revoked ? 0.4 : 1,
+      transition: "stroke 0.2s, stroke-width 0.2s",
     },
-    label: `${(Number(d.budgetCap) / 1e6).toFixed(0)} USDC`,
-    labelStyle: { fill: "#94a3b8", fontSize: 10 },
+    label: pulsing
+      ? `− ${(Number(d.budgetCap) / 1e6).toFixed(0)} USDC`
+      : `${(Number(d.budgetCap) / 1e6).toFixed(0)} USDC`,
+    labelStyle: { fill: pulsing ? SPEND_COLOR : "#94a3b8", fontSize: 10 },
     labelBgStyle: { fill: "#0b0f1a" },
   };
 }
@@ -106,19 +129,52 @@ function delegationEdge(d: Delegation): Edge {
 export function AuthorityGraph({
   agents,
   delegations,
+  capabilities,
+  transactions,
+  lastSpend,
 }: {
   agents: Map<string, Agent>;
   delegations: Map<string, Delegation>;
+  capabilities: Map<string, Capability>;
+  transactions: Map<string, Transaction>;
+  lastSpend: SpendPulse | null;
 }) {
+  const [selection, setSelection] = useState<GraphSelection | null>(null);
+  const [pulsingEdgeId, setPulsingEdgeId] = useState<string | null>(null);
+
+  // When a spend lands, pulse the active delegation edge feeding that agent.
+  useEffect(() => {
+    if (!lastSpend) return;
+    const edge = [...delegations.values()].find(
+      (d) => d.toAgentId === lastSpend.agentId && d.status !== "revoked",
+    );
+    if (!edge) return;
+    setPulsingEdgeId(edge.id);
+    const t = setTimeout(() => setPulsingEdgeId(null), 1400);
+    return () => clearTimeout(t);
+    // Re-run per distinct spend (seq), not on every delegation-map change.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [lastSpend?.seq]);
+
   const { nodes, edges } = useMemo(() => {
     const list = [...agents.values()];
     const pos = layout(list);
     const nodes = list.map((a) =>
-      agentNode(a, pos.get(a.id) ?? { x: 0, y: 0 }),
+      agentNode(
+        a,
+        pos.get(a.id) ?? { x: 0, y: 0 },
+        selection?.kind === "node" && selection.id === a.id,
+      ),
     );
-    const edges = [...delegations.values()].map(delegationEdge);
+    const edges = [...delegations.values()].map((d) =>
+      delegationEdge(
+        d,
+        selection?.kind === "edge" && selection.id === d.id,
+        pulsingEdgeId === d.id,
+      ),
+    );
     return { nodes, edges };
-  }, [agents, delegations]);
+  }, [agents, delegations, selection, pulsingEdgeId]);
 
   if (nodes.length === 0) {
     return (
@@ -129,18 +185,33 @@ export function AuthorityGraph({
   }
 
   return (
-    <ReactFlow
-      nodes={nodes}
-      edges={edges}
-      fitView
-      fitViewOptions={{ padding: 0.3 }}
-      proOptions={{ hideAttribution: false }}
-      nodesDraggable={false}
-      nodesConnectable={false}
-      elementsSelectable={false}
-    >
-      <Background color="#1f2937" gap={24} />
-      <Controls showInteractive={false} className="!bg-panel !text-slate-300" />
-    </ReactFlow>
+    <>
+      <ReactFlow
+        nodes={nodes}
+        edges={edges}
+        fitView
+        fitViewOptions={{ padding: 0.3 }}
+        proOptions={{ hideAttribution: false }}
+        nodesDraggable={false}
+        nodesConnectable={false}
+        elementsSelectable
+        onNodeClick={(_, node) => setSelection({ kind: "node", id: node.id })}
+        onEdgeClick={(_, edge) => setSelection({ kind: "edge", id: edge.id })}
+        onPaneClick={() => setSelection(null)}
+      >
+        <Background color="#1f2937" gap={24} />
+        <Controls showInteractive={false} className="!bg-panel !text-slate-300" />
+      </ReactFlow>
+      {selection && (
+        <GraphDetailPanel
+          selection={selection}
+          agents={agents}
+          delegations={delegations}
+          capabilities={capabilities}
+          transactions={transactions}
+          onClose={() => setSelection(null)}
+        />
+      )}
+    </>
   );
 }
