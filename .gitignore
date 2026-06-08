@@ -27,9 +27,4 @@ coverage/
 .turbo/
 
 # local working docs (untracked by request; README.md stays tracked)
-/CLAUDE.md
-/STATUS.md
-/TODO.md
-/design.md
-/myTasks.md
-/RESOURCES.md
+*.md
