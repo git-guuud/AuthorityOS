@@ -1,7 +1,7 @@
 import cors from "cors";
 import express, { type Express } from "express";
 import { paymentMiddleware, x402ResourceServer } from "@x402/express";
-import { ExactEvmScheme } from "@x402/evm/exact/server";
+import { x402ExactEvmErc7710ServerScheme } from "@metamask/x402";
 import {
   HTTPFacilitatorClient,
   type FacilitatorClient,
@@ -39,6 +39,14 @@ export interface CapabilityServerConfig {
  * (402 challenge → client pays → facilitator verifies + settles → resource is
  * served). An unpaywalled `GET /capabilities` lets a buyer discover the catalog
  * and prices before paying.
+ *
+ * **Option A — delegated payment (the AuthorityOS thesis).** Capabilities are
+ * priced with `assetTransferMethod: "erc7710"`, and the scheme is MetaMask's
+ * {@link x402ExactEvmErc7710ServerScheme}. A buyer pays not from its own balance
+ * but by *redeeming an ERC-7710 delegation* — the USDC moves from the root
+ * MetaMask Smart Account, bounded on-chain by the delegated budget cap. This
+ * requires a facilitator that advertises erc7710 support (MetaMask's), not the
+ * plain x402.org one.
  */
 export function createCapabilityApp(config: CapabilityServerConfig): Express {
   const { payTo, facilitatorUrl, syncFacilitatorOnStart = true } = config;
@@ -48,14 +56,21 @@ export function createCapabilityApp(config: CapabilityServerConfig): Express {
     config.facilitatorClient ?? new HTTPFacilitatorClient({ url: facilitatorUrl });
   const resourceServer = new x402ResourceServer(facilitator).register(
     network,
-    new ExactEvmScheme(),
+    new x402ExactEvmErc7710ServerScheme(),
   );
 
-  // One paywalled route per capability, priced in USD (settled in USDC).
+  // One paywalled route per capability, priced in USD (settled in USDC via an
+  // ERC-7710 delegation redemption — see the Option A note above).
   const routes: RoutesConfig = {};
   for (const cap of CAPABILITIES) {
     routes[`GET ${cap.route}`] = {
-      accepts: { scheme: "exact", price: cap.priceUsd, network, payTo },
+      accepts: {
+        scheme: "exact",
+        price: cap.priceUsd,
+        network,
+        payTo,
+        extra: { assetTransferMethod: "erc7710" },
+      },
       description: cap.description,
     };
   }
