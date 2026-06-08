@@ -1,0 +1,267 @@
+import { describe, expect, it } from "vitest";
+import type {
+  Agent,
+  AuthorityEvent,
+  Capability,
+  Delegation,
+  Mission,
+  Transaction,
+} from "@authorityos/shared";
+import {
+  emptyAuthorityGraphState,
+  reduceAuthorityEvent as reduce,
+} from "./useAuthorityGraph";
+
+// ─── Fixtures ─────────────────────────────────────────────────────────────────
+
+const MISSION_ID = "m1";
+const AT = "2026-06-08T00:00:00.000Z";
+
+/**
+ * Build a typed event, correlating `type` and `payload` exactly like the
+ * engine's own `publish` helper — so a wrong payload for a type is a compile
+ * error here, not a silent test.
+ */
+function event<T extends AuthorityEvent["type"]>(
+  type: T,
+  payload: Extract<AuthorityEvent, { type: T }>["payload"],
+  seq: number,
+): AuthorityEvent {
+  return { seq, type, missionId: MISSION_ID, at: AT, payload } as AuthorityEvent;
+}
+
+function mission(p: Partial<Mission> = {}): Mission {
+  return {
+    id: MISSION_ID,
+    goal: "test goal",
+    budget: "50000000",
+    status: "planning",
+    rootAccount: "0x1111111111111111111111111111111111111111",
+    createdAt: AT,
+    updatedAt: AT,
+    ...p,
+  };
+}
+
+function agent(p: Partial<Agent> & Pick<Agent, "id">): Agent {
+  return {
+    missionId: MISSION_ID,
+    kind: "specialist",
+    role: "Test Agent",
+    status: "working",
+    address: "0xabc",
+    parentId: null,
+    budget: { allocated: "1000000", spent: "0", remaining: "1000000" },
+    capabilityIds: [],
+    createdAt: AT,
+    updatedAt: AT,
+    ...p,
+  };
+}
+
+function delegation(p: Partial<Delegation> & Pick<Delegation, "id">): Delegation {
+  return {
+    missionId: MISSION_ID,
+    fromAgentId: "a0",
+    toAgentId: "a1",
+    status: "active",
+    budgetCap: "1000000",
+    caveats: [],
+    creationTxId: "tx1",
+    revocationTxId: null,
+    createdAt: AT,
+    updatedAt: AT,
+    ...p,
+  };
+}
+
+function capability(p: Partial<Capability> & Pick<Capability, "id">): Capability {
+  return {
+    missionId: MISSION_ID,
+    ownerAgentId: "a1",
+    name: "Premium Trend Data Feed",
+    endpoint: "https://x402.mock/trends",
+    price: "4500000",
+    status: "purchasing",
+    paymentTxId: null,
+    createdAt: AT,
+    ...p,
+  };
+}
+
+function transaction(p: Partial<Transaction> & Pick<Transaction, "id">): Transaction {
+  return {
+    missionId: MISSION_ID,
+    kind: "delegation",
+    status: "confirmed",
+    hash: null,
+    relayerRef: null,
+    explorerUrl: null,
+    mocked: true,
+    createdAt: AT,
+    updatedAt: AT,
+    ...p,
+  };
+}
+
+// ─── Tests ──────────────────────────────────────────────────────────────────
+
+describe("reduceAuthorityEvent", () => {
+  describe("mission", () => {
+    it("sets the mission on created and replaces it on updated", () => {
+      let s = reduce(emptyAuthorityGraphState(), event("mission.created", mission(), 1));
+      expect(s.mission?.status).toBe("planning");
+
+      s = reduce(s, event("mission.updated", mission({ status: "executing" }), 2));
+      expect(s.mission?.status).toBe("executing");
+    });
+  });
+
+  describe("agents", () => {
+    it("adds spawned agents and replaces them on update", () => {
+      let s = reduce(emptyAuthorityGraphState(), event("agent.spawned", agent({ id: "a1" }), 1));
+      expect(s.agents.get("a1")?.status).toBe("working");
+
+      s = reduce(s, event("agent.updated", agent({ id: "a1", status: "idle" }), 2));
+      expect(s.agents.size).toBe(1);
+      expect(s.agents.get("a1")?.status).toBe("idle");
+    });
+
+    it("marks an agent revoked", () => {
+      let s = reduce(emptyAuthorityGraphState(), event("agent.spawned", agent({ id: "a1" }), 1));
+      s = reduce(s, event("agent.revoked", { agentId: "a1" }, 2));
+      expect(s.agents.get("a1")?.status).toBe("revoked");
+    });
+
+    it("ignores a revoke for an unknown agent (no throw, no phantom entry)", () => {
+      const s = reduce(emptyAuthorityGraphState(), event("agent.revoked", { agentId: "ghost" }, 1));
+      expect(s.agents.size).toBe(0);
+    });
+  });
+
+  describe("delegations", () => {
+    it("adds, updates, and revokes delegations", () => {
+      let s = reduce(
+        emptyAuthorityGraphState(),
+        event("delegation.created", delegation({ id: "d1" }), 1),
+      );
+      expect(s.delegations.get("d1")?.status).toBe("active");
+
+      s = reduce(s, event("delegation.updated", delegation({ id: "d1", status: "revoking" }), 2));
+      expect(s.delegations.get("d1")?.status).toBe("revoking");
+
+      s = reduce(s, event("delegation.revoked", { delegationId: "d1" }, 3));
+      expect(s.delegations.get("d1")?.status).toBe("revoked");
+    });
+
+    it("ignores a revoke for an unknown delegation", () => {
+      const s = reduce(emptyAuthorityGraphState(), event("delegation.revoked", { delegationId: "nope" }, 1));
+      expect(s.delegations.size).toBe(0);
+    });
+  });
+
+  describe("capabilities", () => {
+    it("tracks a purchase transitioning purchasing → acquired under one id", () => {
+      let s = reduce(
+        emptyAuthorityGraphState(),
+        event("capability.purchasing", capability({ id: "c1", status: "purchasing" }), 1),
+      );
+      expect(s.capabilities.get("c1")?.status).toBe("purchasing");
+
+      s = reduce(
+        s,
+        event("capability.acquired", capability({ id: "c1", status: "acquired", paymentTxId: "tx9" }), 2),
+      );
+      expect(s.capabilities.size).toBe(1);
+      expect(s.capabilities.get("c1")?.status).toBe("acquired");
+      expect(s.capabilities.get("c1")?.paymentTxId).toBe("tx9");
+    });
+  });
+
+  describe("transactions", () => {
+    it("accumulates transactions by id", () => {
+      let s = reduce(
+        emptyAuthorityGraphState(),
+        event("transaction.updated", transaction({ id: "t1" }), 1),
+      );
+      s = reduce(s, event("transaction.updated", transaction({ id: "t2", kind: "x402-payment" }), 2));
+      expect(s.transactions.size).toBe(2);
+      expect(s.transactions.get("t2")?.kind).toBe("x402-payment");
+    });
+  });
+
+  describe("budget.spent → spend pulse", () => {
+    it("records lastSpend with the event seq and does not touch the agents map", () => {
+      const s0 = reduce(emptyAuthorityGraphState(), event("agent.spawned", agent({ id: "a1" }), 1));
+      const s1 = reduce(
+        s0,
+        event("budget.spent", { agentId: "a1", amount: "500000", reason: "x402: feed" }, 2),
+      );
+
+      expect(s1.lastSpend).toEqual({
+        seq: 2,
+        agentId: "a1",
+        amount: "500000",
+        reason: "x402: feed",
+      });
+      // budget.spent is a pure signal — agent budgets arrive via agent.updated,
+      // so the agents map must be carried by reference, not rebuilt.
+      expect(s1.agents).toBe(s0.agents);
+    });
+
+    it("keeps the latest spend (re-keyed by seq) so the pulse re-triggers", () => {
+      let s = reduce(
+        emptyAuthorityGraphState(),
+        event("budget.spent", { agentId: "a1", amount: "100", reason: "r1" }, 5),
+      );
+      s = reduce(s, event("budget.spent", { agentId: "a2", amount: "200", reason: "r2" }, 9));
+      expect(s.lastSpend?.seq).toBe(9);
+      expect(s.lastSpend?.agentId).toBe("a2");
+    });
+  });
+
+  describe("immutability", () => {
+    it("returns fresh collections without mutating prior state", () => {
+      const s0 = reduce(emptyAuthorityGraphState(), event("agent.spawned", agent({ id: "a1" }), 1));
+      const s1 = reduce(s0, event("agent.spawned", agent({ id: "a2" }), 2));
+
+      expect(s0.agents.size).toBe(1);
+      expect(s1.agents.size).toBe(2);
+      expect(s1.agents).not.toBe(s0.agents);
+    });
+  });
+
+  describe("folding a full mocked mission", () => {
+    it("reconstructs the graph from an ordered event log", () => {
+      const log: AuthorityEvent[] = [
+        event("mission.created", mission({ status: "draft" }), 1),
+        event("agent.spawned", agent({ id: "root", kind: "root", role: "Smart Account" }), 2),
+        event("mission.updated", mission({ status: "planning" }), 3),
+        event("agent.spawned", agent({ id: "mgr", kind: "manager", parentId: "root" }), 4),
+        event("delegation.created", delegation({ id: "d1", fromAgentId: "root", toAgentId: "mgr" }), 5),
+        event("agent.spawned", agent({ id: "res", role: "Research Agent", parentId: "mgr" }), 6),
+        event("delegation.created", delegation({ id: "d2", fromAgentId: "mgr", toAgentId: "res" }), 7),
+        event("capability.purchasing", capability({ id: "c1", ownerAgentId: "res" }), 8),
+        event("transaction.updated", transaction({ id: "txp", kind: "x402-payment" }), 9),
+        event("capability.acquired", capability({ id: "c1", ownerAgentId: "res", status: "acquired" }), 10),
+        event("budget.spent", { agentId: "res", amount: "4500000", reason: "x402: feed" }, 11),
+        event("mission.updated", mission({ status: "dissolving" }), 12),
+        event("delegation.revoked", { delegationId: "d2" }, 13),
+        event("agent.revoked", { agentId: "res" }, 14),
+        event("mission.updated", mission({ status: "completed" }), 15),
+      ];
+
+      const final = log.reduce(reduce, emptyAuthorityGraphState());
+
+      expect(final.mission?.status).toBe("completed");
+      expect(final.agents.size).toBe(3); // root, manager, research
+
+      expect(final.agents.get("res")?.status).toBe("revoked");
+      expect(final.delegations.size).toBe(2);
+      expect(final.delegations.get("d2")?.status).toBe("revoked");
+      expect(final.capabilities.get("c1")?.status).toBe("acquired");
+      expect(final.transactions.size).toBe(1);
+      expect(final.lastSpend?.seq).toBe(11);
+    });
+  });
+});
