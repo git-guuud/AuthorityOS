@@ -1,5 +1,6 @@
 import type {
   Agent,
+  AuthorityEvent,
   Capability,
   Delegation,
   Mission,
@@ -23,6 +24,14 @@ export interface MissionState {
   delegations: Map<string, Delegation>;
   capabilities: Map<string, Capability>;
   transactions: Map<string, Transaction>;
+  /**
+   * Append-only, ordered log of every authority event emitted for this mission.
+   * The current-state maps above are the *fold* of this log; the log itself is
+   * what the timeline view replays — it survives dissolution (when the graph
+   * empties) and lets a reloaded client rebuild the full history. Served by
+   * `GET /missions/:id/events`.
+   */
+  events: AuthorityEvent[];
 }
 
 export class Store {
@@ -35,9 +44,26 @@ export class Store {
       delegations: new Map(),
       capabilities: new Map(),
       transactions: new Map(),
+      events: [],
     };
     this.missions.set(mission.id, state);
     return state;
+  }
+
+  /**
+   * Append an emitted event to its mission's ordered log. Called once per
+   * published event (wired in index.ts via an eventBus subscription). Events for
+   * an unknown mission are ignored — `mission.created` always follows
+   * `store.create`, so the slot exists by the time any event lands.
+   */
+  appendEvent(event: AuthorityEvent): void {
+    this.missions.get(event.missionId)?.events.push(event);
+  }
+
+  /** The ordered event log for a mission, or undefined if unknown. */
+  events(missionId: string): AuthorityEvent[] | undefined {
+    const s = this.missions.get(missionId);
+    return s ? [...s.events] : undefined;
   }
 
   get(missionId: string): MissionState | undefined {

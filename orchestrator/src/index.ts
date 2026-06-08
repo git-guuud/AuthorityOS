@@ -20,6 +20,11 @@ const engine = new OrchestrationEngine({
   ids: new SequentialIds(),
 });
 
+// Retain every emitted event in its mission's ordered log so the timeline view
+// can replay the full authority history (and a reloaded client can rebuild it).
+// Registered once at startup, before any mission is created. See store.appendEvent.
+eventBus.subscribe((event) => store.appendEvent(event));
+
 const app = express();
 app.use(cors());
 app.use(express.json());
@@ -54,6 +59,18 @@ app.get("/missions/:id", (req, res) => {
   const snap = store.snapshot(req.params.id);
   if (!snap) return res.status(404).json({ error: "mission not found" });
   res.json(snap);
+});
+
+/**
+ * Ordered authority-event log for one mission — the timeline view seeds from
+ * this (like the graph seeds from the snapshot) then folds the live SSE stream
+ * on top, deduped by `seq`. Survives dissolution, so a reload still shows the
+ * full history.
+ */
+app.get("/missions/:id/events", (req, res) => {
+  const events = store.events(req.params.id);
+  if (!events) return res.status(404).json({ error: "mission not found" });
+  res.json(events);
 });
 
 /**

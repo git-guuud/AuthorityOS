@@ -5,7 +5,9 @@ import type { Mission } from "@authorityos/shared";
 import { AuthorityGraph } from "@/components/AuthorityGraph";
 import { ConnectWallet } from "@/components/ConnectWallet";
 import { MissionPanel } from "@/components/MissionPanel";
+import { Timeline } from "@/components/Timeline";
 import { useAuthorityGraph } from "@/lib/useAuthorityGraph";
+import { useMissionTimeline } from "@/lib/useMissionTimeline";
 
 // Survives a page reload so the graph can re-scope to the in-flight mission and
 // rebuild it from the orchestrator snapshot instead of starting blank.
@@ -35,6 +37,10 @@ export default function Home() {
     lastSpend,
     connected,
   } = useAuthorityGraph(missionId);
+
+  // The append-only authority history — stays populated after the graph
+  // dissolves, and rebuilds from the server log on reload.
+  const timeline = useMissionTimeline(missionId);
 
   // Live mission aggregates. Spend only ever lands on the buying agent's
   // budget (x402 purchases), so summing every agent's `spent` is the true
@@ -95,6 +101,7 @@ export default function Home() {
             transactions={transactions}
             lastSpend={lastSpend}
           />
+          <Timeline events={timeline} />
         </section>
       </div>
     </main>

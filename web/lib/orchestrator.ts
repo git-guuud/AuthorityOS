@@ -1,4 +1,4 @@
-import type { Mission, MissionSnapshot } from "@authorityos/shared";
+import type { AuthorityEvent, Mission, MissionSnapshot } from "@authorityos/shared";
 
 export const ORCHESTRATOR_URL =
   process.env.NEXT_PUBLIC_ORCHESTRATOR_URL ?? "http://localhost:4000";
@@ -52,6 +52,23 @@ export async function fetchMissionSnapshot(
   if (res.status === 404) return null;
   if (!res.ok) {
     throw new Error(`fetchMissionSnapshot failed (${res.status})`);
+  }
+  return res.json();
+}
+
+/**
+ * Ordered authority-event log for a mission (`GET /missions/:id/events`). The
+ * timeline seeds from this then folds the live SSE stream on top. Returns null
+ * on 404 (mission not yet in the store) so the caller falls back to the live
+ * stream alone.
+ */
+export async function fetchMissionEvents(
+  missionId: string,
+): Promise<AuthorityEvent[] | null> {
+  const res = await fetch(`${ORCHESTRATOR_URL}/missions/${missionId}/events`);
+  if (res.status === 404) return null;
+  if (!res.ok) {
+    throw new Error(`fetchMissionEvents failed (${res.status})`);
   }
   return res.json();
 }

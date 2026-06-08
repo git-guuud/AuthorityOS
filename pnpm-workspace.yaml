@@ -2,6 +2,7 @@ packages:
   - "shared"
   - "orchestrator"
   - "web"
+  - "services/*"
 allowBuilds:
   bufferutil: true
   esbuild: true

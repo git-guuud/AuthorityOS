@@ -26,5 +26,7 @@ coverage/
 *.tsbuildinfo
 .turbo/
 
-# local working docs (untracked by request; README.md stays tracked)
+# local working docs (untracked by request; README.md stays tracked everywhere)
 *.md
+!README.md
+!**/README.md
