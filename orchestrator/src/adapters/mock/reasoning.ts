@@ -1,0 +1,69 @@
+/**
+ * MOCK ReasoningPort — stands in for Venice until Day 4.
+ *
+ * Returns a deterministic, demo-friendly org plan and per-agent action lists.
+ * Budgets are computed as fractions of the input so the plan scales with
+ * whatever budget the mission was granted. NO Venice call happens here.
+ */
+
+import type {
+  AgentAction,
+  OrgPlan,
+  PlanAgentActionsInput,
+  PlanOrgInput,
+  ReasoningPort,
+} from "../../ports/index.js";
+
+/** Percentage of a bigint-string amount, floored. */
+function pct(amount: string, percent: bigint): string {
+  return ((BigInt(amount) * percent) / 100n).toString();
+}
+
+export class MockReasoningAdapter implements ReasoningPort {
+  async planOrg({ goal, budget }: PlanOrgInput): Promise<OrgPlan> {
+    return {
+      summary: `[MOCK] Org plan for "${goal}": delegate to a Research Agent (gather market data) and a Writer Agent (draft the brief).`,
+      managerBudget: budget, // manager holds the full mission cap, sub-allocates below
+      specialists: [
+        {
+          role: "Research Agent",
+          objective: "Gather 2026 NFT gaming market data and trends.",
+          budget: pct(budget, 60n),
+        },
+        {
+          role: "Writer Agent",
+          objective: "Draft the launch brief from research findings.",
+          budget: pct(budget, 20n),
+        },
+      ],
+    };
+  }
+
+  async planAgentActions({
+    agentRole,
+    budget,
+  }: PlanAgentActionsInput): Promise<AgentAction[]> {
+    // The Research Agent drives the interesting path: hits a capability gap,
+    // buys premium data via x402, then spawns a Trend Specialist (redelegation).
+    if (agentRole === "Research Agent") {
+      return [
+        {
+          type: "buy-capability",
+          name: "Premium Trend Data Feed",
+          endpoint: "https://x402.mock/trends",
+          price: pct(budget.allocated, 15n),
+        },
+        {
+          type: "spawn-subagent",
+          role: "Trend Specialist",
+          objective: "Deep-dive emerging 2026 NFT gaming trends.",
+          budget: pct(budget.allocated, 30n),
+        },
+        { type: "report-done", summary: "[MOCK] Research complete." },
+      ];
+    }
+
+    // Everyone else just does their work and reports done (terminates spawning).
+    return [{ type: "report-done", summary: `[MOCK] ${agentRole} complete.` }];
+  }
+}

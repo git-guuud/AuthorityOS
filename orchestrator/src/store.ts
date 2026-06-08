@@ -30,7 +30,7 @@ export interface MissionSnapshot {
   transactions: Transaction[];
 }
 
-class Store {
+export class Store {
   private missions = new Map<string, MissionState>();
 
   create(mission: Mission): MissionState {

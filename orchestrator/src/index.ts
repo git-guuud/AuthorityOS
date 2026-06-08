@@ -2,10 +2,22 @@ import cors from "cors";
 import express from "express";
 import type { Mission } from "@authorityos/shared";
 import { eventBus } from "./eventBus.js";
-import { runDemoMission } from "./demoMission.js";
 import { store } from "./store.js";
+import { createMockPorts } from "./adapters/mock/index.js";
+import { OrchestrationEngine, SequentialIds, SystemClock } from "./engine/index.js";
 
 const PORT = Number(process.env.ORCHESTRATOR_PORT ?? 4000);
+
+// The orchestration engine, wired with the (clearly-MOCKED) port adapters.
+// Real Venice / ERC-7710+1Shot / x402 adapters drop in here on Days 3–5 —
+// nothing else in this file changes. See adapters/mock + ports.
+const engine = new OrchestrationEngine({
+  store,
+  events: eventBus,
+  ports: createMockPorts(),
+  clock: new SystemClock(),
+  ids: new SequentialIds(),
+});
 
 const app = express();
 app.use(cors());
@@ -28,9 +40,9 @@ app.get("/missions/:id", (req, res) => {
 });
 
 /**
- * Create a mission. For the Day 1 scaffold this kicks off a clearly-MOCKED
- * lifecycle (see demoMission.ts). The real Venice/ERC-7710/x402 pipeline
- * replaces runDemoMission in later days.
+ * Create a mission and hand it to the orchestration engine. The engine drives
+ * the full authority lifecycle through its ports — today those are MOCK adapters
+ * (no chain/Venice/x402/1Shot yet); real adapters replace them on Days 3–5.
  */
 app.post("/missions", (req, res) => {
   const { goal, budget, rootAccount } = req.body ?? {};
@@ -56,8 +68,8 @@ app.post("/missions", (req, res) => {
     at: ts,
     payload: mission,
   });
-  // Fire-and-forget the (mocked) lifecycle.
-  void runDemoMission(mission);
+  // Fire-and-forget the lifecycle; progress streams over SSE (/events).
+  void engine.runMission(mission);
   res.status(201).json(mission);
 });
 

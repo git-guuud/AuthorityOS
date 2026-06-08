@@ -1,0 +1,464 @@
+/**
+ * OrchestrationEngine — drives a mission's authority lifecycle.
+ *
+ * The engine owns the *sequence* of authority decisions and keeps the mission
+ * store and the event stream consistent. It performs NO chain / Venice / x402 /
+ * 1Shot work itself — every such action goes through a {@link Ports} interface,
+ * so swapping the mock adapters for real ones (Days 3–5) never touches this file.
+ *
+ * Lifecycle (mirrors the demo script in design.md):
+ *   root (Smart Account)
+ *     → planning:  Manager designs the org (ReasoningPort)
+ *     → executing: delegate Manager + specialists (DelegationPort)
+ *                  each specialist runs its action plan — may buy a capability
+ *                  (PaymentPort / x402) or spawn a sub-agent (redelegation)
+ *     → dissolving: revoke every delegation, agents fade
+ *     → completed
+ */
+
+import type {
+  Address,
+  Agent,
+  AgentKind,
+  AuthorityEvent,
+  Budget,
+  Capability,
+  Caveat,
+  Delegation,
+  Mission,
+  MissionStatus,
+  TokenAmount,
+  Transaction,
+} from "@authorityos/shared";
+import type { MissionState, Store } from "../store.js";
+import type {
+  Clock,
+  EventSink,
+  IdGenerator,
+  Ports,
+  TxReceipt,
+} from "../ports/index.js";
+
+export interface EngineDeps {
+  store: Store;
+  events: EventSink;
+  ports: Ports;
+  clock: Clock;
+  ids: IdGenerator;
+}
+
+/** Hard ceiling on agents per mission — guardrail against runaway spawning. */
+const MAX_AGENTS = 12;
+
+function makeBudget(allocated: TokenAmount, spent: TokenAmount = "0"): Budget {
+  return {
+    allocated,
+    spent,
+    remaining: (BigInt(allocated) - BigInt(spent)).toString(),
+  };
+}
+
+function requireAddress(agent: Agent): Address {
+  if (!agent.address) {
+    throw new Error(`agent ${agent.id} (${agent.role}) has no on-chain address`);
+  }
+  return agent.address;
+}
+
+export class OrchestrationEngine {
+  constructor(private readonly deps: EngineDeps) {}
+
+  /** Run a mission to completion. Catches and records failures as `failed`. */
+  async runMission(mission: Mission): Promise<void> {
+    const state = this.deps.store.get(mission.id);
+    if (!state) return;
+    try {
+      await this.execute(state);
+    } catch (err) {
+      console.error("[engine] mission failed:", err);
+      this.setMissionStatus(state, "failed");
+    }
+  }
+
+  // ─── Lifecycle ─────────────────────────────────────────────────────────────
+
+  private async execute(state: MissionState): Promise<void> {
+    const { ports, clock } = this.deps;
+    const mission = state.mission;
+
+    // Root node = the user's MetaMask Smart Account, source of all authority.
+    const root = this.addAgent(state, {
+      kind: "root",
+      role: "Smart Account",
+      status: "active",
+      address: mission.rootAccount,
+      parentId: null,
+      budget: makeBudget(mission.budget),
+    });
+
+    await clock.sleep(400);
+    this.setMissionStatus(state, "planning");
+
+    // Manager Agent designs the institution.
+    const plan = await ports.reasoning.planOrg({
+      goal: mission.goal,
+      budget: mission.budget,
+    });
+    const manager = await this.createAgent(state, {
+      parent: root,
+      kind: "manager",
+      role: "Manager Agent",
+      budgetCap: plan.managerBudget,
+      caveats: [
+        {
+          type: "budget-cap",
+          description: "Total mission budget",
+          value: plan.managerBudget,
+        },
+      ],
+    });
+
+    await clock.sleep(400);
+    this.setMissionStatus(state, "executing");
+
+    // Manager delegates to the planned specialists.
+    const work: Array<{ agent: Agent; objective: string }> = [];
+    for (const spec of plan.specialists) {
+      const agent = await this.createAgent(state, {
+        parent: manager,
+        kind: "specialist",
+        role: spec.role,
+        budgetCap: spec.budget,
+        caveats: [
+          { type: "budget-cap", description: `${spec.role} budget`, value: spec.budget },
+        ],
+      });
+      work.push({ agent, objective: spec.objective });
+      await clock.sleep(300);
+    }
+
+    // Each agent executes its action plan; spawned sub-agents join the queue.
+    while (work.length > 0) {
+      const { agent, objective } = work.shift()!;
+      const spawned = await this.runAgentActions(state, agent, objective);
+      work.push(...spawned);
+    }
+
+    // Mission done → dissolve the institution back to the root account.
+    await clock.sleep(400);
+    this.setMissionStatus(state, "dissolving");
+    await this.dissolve(state);
+
+    this.setMissionStatus(state, "completed");
+  }
+
+  /**
+   * Run one agent's reasoning-decided actions. Returns any sub-agents it spawned
+   * (so the caller can run their action plans too).
+   */
+  private async runAgentActions(
+    state: MissionState,
+    agent: Agent,
+    objective: string,
+  ): Promise<Array<{ agent: Agent; objective: string }>> {
+    const { ports, clock } = this.deps;
+    const spawned: Array<{ agent: Agent; objective: string }> = [];
+
+    const actions = await ports.reasoning.planAgentActions({
+      agentRole: agent.role,
+      objective,
+      budget: agent.budget,
+    });
+
+    for (const action of actions) {
+      switch (action.type) {
+        case "buy-capability":
+          await this.buyCapability(state, agent, action);
+          break;
+
+        case "spawn-subagent": {
+          if (state.agents.size >= MAX_AGENTS) {
+            console.warn(`[engine] MAX_AGENTS reached; skipping ${action.role}`);
+            break;
+          }
+          const sub = await this.createAgent(state, {
+            parent: agent,
+            kind: "specialist",
+            role: action.role,
+            budgetCap: action.budget,
+            caveats: [
+              {
+                type: "budget-cap",
+                description: `${action.role} budget`,
+                value: action.budget,
+              },
+            ],
+            redelegate: true, // subset of the agent's own authority
+          });
+          spawned.push({ agent: sub, objective: action.objective });
+          break;
+        }
+
+        case "report-done":
+          this.updateAgent(state, agent.id, { status: "idle" });
+          break;
+      }
+      await clock.sleep(300);
+    }
+
+    return spawned;
+  }
+
+  /** Revoke every delegation (newest first) and fade its agents. */
+  private async dissolve(state: MissionState): Promise<void> {
+    const { ports, clock } = this.deps;
+    const delegations = [...state.delegations.values()].reverse();
+
+    for (const delegation of delegations) {
+      if (delegation.status === "revoked") continue;
+
+      this.updateDelegation(state, delegation.id, { status: "revoking" });
+      this.updateAgent(state, delegation.toAgentId, { status: "revoking" });
+
+      const receipt = await ports.delegation.revoke({
+        missionId: state.mission.id,
+        delegation,
+      });
+      const tx = this.recordTx(state, receipt);
+
+      this.updateDelegation(state, delegation.id, {
+        status: "revoked",
+        revocationTxId: tx.id,
+      });
+      this.publish(state, "delegation.revoked", { delegationId: delegation.id });
+
+      this.updateAgent(state, delegation.toAgentId, { status: "revoked" });
+      this.publish(state, "agent.revoked", { agentId: delegation.toAgentId });
+
+      await clock.sleep(250);
+    }
+  }
+
+  // ─── Agent + delegation creation ────────────────────────────────────────────
+
+  /** Create a child agent: mint its identity, then delegate authority to it. */
+  private async createAgent(
+    state: MissionState,
+    opts: {
+      parent: Agent;
+      kind: AgentKind;
+      role: string;
+      budgetCap: TokenAmount;
+      caveats: Caveat[];
+      /** Use ERC-7710 redelegation (child of an agent) vs. a fresh delegation. */
+      redelegate?: boolean;
+    },
+  ): Promise<Agent> {
+    const { ports } = this.deps;
+
+    const identity = await ports.identity.createAgentIdentity();
+    const agent = this.addAgent(state, {
+      kind: opts.kind,
+      role: opts.role,
+      status: "spawning",
+      address: identity.address,
+      parentId: opts.parent.id,
+      budget: makeBudget(opts.budgetCap),
+    });
+
+    const params = {
+      missionId: state.mission.id,
+      fromAddress: requireAddress(opts.parent),
+      toAddress: identity.address,
+      budgetCap: opts.budgetCap,
+      caveats: opts.caveats,
+    };
+    const receipt = opts.redelegate
+      ? await ports.delegation.redelegate(params)
+      : await ports.delegation.delegate(params);
+    const tx = this.recordTx(state, receipt.tx);
+
+    this.addDelegation(state, {
+      fromAgentId: opts.parent.id,
+      toAgentId: agent.id,
+      budgetCap: opts.budgetCap,
+      caveats: opts.caveats,
+      creationTxId: tx.id,
+    });
+
+    this.updateAgent(state, agent.id, { status: "working" });
+    return state.agents.get(agent.id)!;
+  }
+
+  /** Buy a capability via x402 and charge it against the agent's budget. */
+  private async buyCapability(
+    state: MissionState,
+    agent: Agent,
+    action: { name: string; endpoint: string; price: TokenAmount },
+  ): Promise<void> {
+    const { ports, clock, ids } = this.deps;
+    const now = clock.now();
+
+    const cap: Capability = {
+      id: ids.next("cap"),
+      missionId: state.mission.id,
+      ownerAgentId: agent.id,
+      name: action.name,
+      endpoint: action.endpoint,
+      price: action.price,
+      status: "purchasing",
+      paymentTxId: null,
+      createdAt: now,
+    };
+    state.capabilities.set(cap.id, cap);
+    this.publish(state, "capability.purchasing", cap);
+
+    const receipt = await ports.payment.purchaseCapability({
+      missionId: state.mission.id,
+      buyerAddress: requireAddress(agent),
+      name: action.name,
+      endpoint: action.endpoint,
+      maxPrice: action.price,
+    });
+    const tx = this.recordTx(state, receipt.tx);
+
+    const acquired: Capability = {
+      ...cap,
+      price: receipt.price,
+      status: "acquired",
+      paymentTxId: tx.id,
+    };
+    state.capabilities.set(cap.id, acquired);
+    this.publish(state, "capability.acquired", acquired);
+
+    // Account the spend against the buyer's delegated budget.
+    const current = state.agents.get(agent.id)!;
+    const newSpent = (BigInt(current.budget.spent) + BigInt(receipt.price)).toString();
+    this.updateAgent(state, agent.id, {
+      budget: makeBudget(current.budget.allocated, newSpent),
+      capabilityIds: [...current.capabilityIds, cap.id],
+    });
+    this.publish(state, "budget.spent", {
+      agentId: agent.id,
+      amount: receipt.price,
+      reason: `x402: ${action.name}`,
+    });
+  }
+
+  // ─── Store + event helpers (keep persistence and stream in lockstep) ─────────
+
+  private addAgent(
+    state: MissionState,
+    partial: Omit<Agent, "id" | "missionId" | "capabilityIds" | "createdAt" | "updatedAt">,
+  ): Agent {
+    const now = this.deps.clock.now();
+    const agent: Agent = {
+      ...partial,
+      id: this.deps.ids.next("agent"),
+      missionId: state.mission.id,
+      capabilityIds: [],
+      createdAt: now,
+      updatedAt: now,
+    };
+    state.agents.set(agent.id, agent);
+    this.publish(state, "agent.spawned", agent);
+    return agent;
+  }
+
+  private updateAgent(
+    state: MissionState,
+    agentId: string,
+    patch: Partial<Agent>,
+  ): void {
+    const existing = state.agents.get(agentId);
+    if (!existing) return;
+    const updated: Agent = { ...existing, ...patch, updatedAt: this.deps.clock.now() };
+    state.agents.set(agentId, updated);
+    this.publish(state, "agent.updated", updated);
+  }
+
+  private addDelegation(
+    state: MissionState,
+    partial: Pick<
+      Delegation,
+      "fromAgentId" | "toAgentId" | "budgetCap" | "caveats" | "creationTxId"
+    >,
+  ): Delegation {
+    const now = this.deps.clock.now();
+    const delegation: Delegation = {
+      ...partial,
+      id: this.deps.ids.next("del"),
+      missionId: state.mission.id,
+      status: "active",
+      revocationTxId: null,
+      createdAt: now,
+      updatedAt: now,
+    };
+    state.delegations.set(delegation.id, delegation);
+    this.publish(state, "delegation.created", delegation);
+    return delegation;
+  }
+
+  private updateDelegation(
+    state: MissionState,
+    delegationId: string,
+    patch: Partial<Delegation>,
+  ): void {
+    const existing = state.delegations.get(delegationId);
+    if (!existing) return;
+    const updated: Delegation = {
+      ...existing,
+      ...patch,
+      updatedAt: this.deps.clock.now(),
+    };
+    state.delegations.set(delegationId, updated);
+    this.publish(state, "delegation.updated", updated);
+  }
+
+  private recordTx(state: MissionState, receipt: TxReceipt): Transaction {
+    const now = this.deps.clock.now();
+    const tx: Transaction = {
+      id: this.deps.ids.next("tx"),
+      missionId: state.mission.id,
+      kind: receipt.kind,
+      status: receipt.status,
+      hash: receipt.hash,
+      relayerRef: receipt.relayerRef,
+      explorerUrl: receipt.explorerUrl,
+      mocked: receipt.mocked,
+      createdAt: now,
+      updatedAt: now,
+    };
+    state.transactions.set(tx.id, tx);
+    this.publish(state, "transaction.updated", tx);
+    return tx;
+  }
+
+  private setMissionStatus(state: MissionState, status: MissionStatus): void {
+    const mission: Mission = {
+      ...state.mission,
+      status,
+      updatedAt: this.deps.clock.now(),
+    };
+    state.mission = mission;
+    this.publish(state, "mission.updated", mission);
+  }
+
+  /**
+   * Publish a typed authority event. The cast bridges the per-type payload to
+   * the event union — `type` and `payload` are correlated by the generic, so
+   * call sites stay fully type-checked.
+   */
+  private publish<T extends AuthorityEvent["type"]>(
+    state: MissionState,
+    type: T,
+    payload: Extract<AuthorityEvent, { type: T }>["payload"],
+  ): void {
+    this.deps.events.publish({
+      type,
+      missionId: state.mission.id,
+      at: this.deps.clock.now(),
+      payload,
+    } as Omit<AuthorityEvent, "seq">);
+  }
+}
