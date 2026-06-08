@@ -25,3 +25,10 @@ pnpm-debug.log*
 coverage/
 *.tsbuildinfo
 .turbo/
+
+# local working docs (untracked by request; README.md stays tracked)
+/CLAUDE.md
+/STATUS.md
+/TODO.md
+/design.md
+/myTasks.md
