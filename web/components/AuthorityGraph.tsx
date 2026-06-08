@@ -63,6 +63,8 @@ function agentNode(
 ): Node {
   const accent = KIND_ACCENT[agent.kind];
   const dim = agent.status === "revoked";
+  // Authority in flight: the spawn/teardown tx hasn't confirmed yet.
+  const inFlight = agent.status === "spawning" || agent.status === "revoking";
   const remaining = (Number(agent.budget.remaining) / 1e6).toFixed(1);
   return {
     id: agent.id,
@@ -82,13 +84,13 @@ function agentNode(
     style: {
       background: "#121826",
       color: dim ? "#475569" : "#e2e8f0",
-      border: `1px solid ${dim ? "#1f2937" : accent}`,
+      border: `1px ${inFlight ? "dashed" : "solid"} ${dim ? "#1f2937" : accent}`,
       borderRadius: 12,
       padding: "8px 12px",
       width: 170,
       fontSize: 12,
       cursor: "pointer",
-      opacity: dim ? 0.5 : 1,
+      opacity: dim ? 0.5 : inFlight ? 0.8 : 1,
       boxShadow: selected
         ? `0 0 0 2px ${accent}, 0 8px 24px #0008`
         : dim

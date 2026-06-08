@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import type { AuthorityEvent, Mission } from "@authorityos/shared";
+import type {
+  AuthorityEvent,
+  Delegation,
+  Mission,
+  Transaction,
+} from "@authorityos/shared";
 import { Store } from "../store.js";
 import { EventBus } from "../eventBus.js";
 import { createMockPorts } from "../adapters/mock/index.js";
@@ -92,6 +97,74 @@ describe("OrchestrationEngine (mock ports)", () => {
     expect(BigInt(research.budget.spent)).toBeGreaterThan(0n);
     expect(snap.capabilities).toHaveLength(1);
     expect(snap.capabilities[0]!.status).toBe("acquired");
+  });
+
+  it("relays authority in-flight: delegations go pending→active, txs submitted→confirmed", async () => {
+    const { store, engine, log } = setup();
+    const mission = newMission();
+    store.create(mission);
+
+    await engine.runMission(mission);
+
+    // Every creation delegation is first announced `pending`, then activated.
+    const created = log.filter((e) => e.type === "delegation.created");
+    expect(created.length).toBeGreaterThan(0);
+    expect(
+      created.every((e) => (e.payload as Delegation).status === "pending"),
+    ).toBe(true);
+    const activated = log.filter(
+      (e) =>
+        e.type === "delegation.updated" &&
+        (e.payload as Delegation).status === "active",
+    );
+    expect(activated).toHaveLength(created.length);
+
+    // For each delegation, `pending` is emitted before `active` (in-flight first).
+    for (const c of created) {
+      const id = (c.payload as Delegation).id;
+      const active = activated.find((e) => (e.payload as Delegation).id === id)!;
+      expect(active.seq).toBeGreaterThan(c.seq);
+    }
+
+    // Each relayed tx is first `submitted` (no hash), later `confirmed`.
+    const txEvents = log
+      .filter((e) => e.type === "transaction.updated")
+      .map((e) => e.payload as Transaction);
+    const submitted = txEvents.filter((t) => t.status === "submitted");
+    expect(submitted.length).toBeGreaterThan(0);
+    expect(submitted.every((t) => t.hash === null)).toBe(true);
+
+    // Final stored txs have all settled to `confirmed`.
+    const snap = store.snapshot(mission.id)!;
+    expect(snap.transactions.every((t) => t.status === "confirmed")).toBe(true);
+    // Every tx id passed through submitted before its confirmed event.
+    for (const tx of snap.transactions) {
+      const sub = txEvents.find(
+        (t) => t.id === tx.id && t.status === "submitted",
+      );
+      expect(sub).toBeDefined();
+    }
+  });
+
+  it("keeps a capability `purchasing` until its x402 payment confirms", async () => {
+    const { store, engine, log } = setup();
+    const mission = newMission();
+    store.create(mission);
+
+    await engine.runMission(mission);
+
+    // The x402 payment tx is submitted between purchasing and acquired.
+    const purchasingSeq = log.find((e) => e.type === "capability.purchasing")!.seq;
+    const acquiredSeq = log.find((e) => e.type === "capability.acquired")!.seq;
+    const paymentSubmittedSeq = log.find(
+      (e) =>
+        e.type === "transaction.updated" &&
+        (e.payload as Transaction).kind === "x402-payment" &&
+        (e.payload as Transaction).status === "submitted",
+    )!.seq;
+
+    expect(purchasingSeq).toBeLessThan(paymentSubmittedSeq);
+    expect(paymentSubmittedSeq).toBeLessThan(acquiredSeq);
   });
 
   it("flags every transaction as mocked (no real chain calls yet)", async () => {

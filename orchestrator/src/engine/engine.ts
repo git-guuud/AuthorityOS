@@ -50,6 +50,17 @@ export interface EngineDeps {
 /** Hard ceiling on agents per mission — guardrail against runaway spawning. */
 const MAX_AGENTS = 12;
 
+/**
+ * Pacing beat between relaying a tx (submitted, in-flight) and its confirmation.
+ * Gives the live graph a visible "authority in flight" phase — animated pending
+ * edge / submitted tx — before it settles. With the mock adapters both phases
+ * are synthesized locally and flagged `mocked: true`; the real 1Shot adapter
+ * (Day 3) will drive confirmation from the relayer webhook through this same
+ * submit → confirm seam. In tests `clock.sleep` is a no-op, so the two phases
+ * still emit as distinct events without real delay.
+ */
+const CONFIRM_MS = 350;
+
 function makeBudget(allocated: TokenAmount, spent: TokenAmount = "0"): Budget {
   return {
     allocated,
@@ -224,7 +235,10 @@ export class OrchestrationEngine {
         missionId: state.mission.id,
         delegation,
       });
-      const tx = this.recordTx(state, receipt);
+
+      // Revocation in-flight: edge + agent stay `revoking` until the tx confirms.
+      const tx = this.submitTx(state, receipt);
+      await this.confirmTx(state, tx.id, receipt);
 
       this.updateDelegation(state, delegation.id, {
         status: "revoked",
@@ -276,9 +290,11 @@ export class OrchestrationEngine {
     const receipt = opts.redelegate
       ? await ports.delegation.redelegate(params)
       : await ports.delegation.delegate(params);
-    const tx = this.recordTx(state, receipt.tx);
 
-    this.addDelegation(state, {
+    // Relay in-flight: the delegation edge is `pending` and the agent stays
+    // `spawning` until the creation tx confirms on-chain.
+    const tx = this.submitTx(state, receipt.tx);
+    const delegation = this.addDelegation(state, {
       fromAgentId: opts.parent.id,
       toAgentId: agent.id,
       budgetCap: opts.budgetCap,
@@ -286,6 +302,8 @@ export class OrchestrationEngine {
       creationTxId: tx.id,
     });
 
+    await this.confirmTx(state, tx.id, receipt.tx);
+    this.updateDelegation(state, delegation.id, { status: "active" });
     this.updateAgent(state, agent.id, { status: "working" });
     return state.agents.get(agent.id)!;
   }
@@ -348,7 +366,11 @@ export class OrchestrationEngine {
       endpoint: action.endpoint,
       maxPrice: action.price,
     });
-    const tx = this.recordTx(state, receipt.tx);
+
+    // The capability stays `purchasing` while the x402 payment is in-flight,
+    // flipping to `acquired` only once the payment tx confirms.
+    const tx = this.submitTx(state, receipt.tx);
+    await this.confirmTx(state, tx.id, receipt.tx);
 
     const acquired: Capability = {
       ...cap,
@@ -417,7 +439,9 @@ export class OrchestrationEngine {
       ...partial,
       id: this.deps.ids.next("del"),
       missionId: state.mission.id,
-      status: "active",
+      // Born in-flight (relay submitted, awaiting confirmation); the caller
+      // flips it to `active` once its creation tx confirms.
+      status: "pending",
       revocationTxId: null,
       createdAt: now,
       updatedAt: now,
@@ -460,6 +484,46 @@ export class OrchestrationEngine {
     state.transactions.set(tx.id, tx);
     this.publish(state, "transaction.updated", tx);
     return tx;
+  }
+
+  /**
+   * Record a freshly-relayed tx as in-flight: `submitted`, no hash yet (the hash
+   * lands on confirmation). The relay's final status/hash from `receipt` are
+   * applied later by {@link confirmTx}.
+   */
+  private submitTx(state: MissionState, receipt: TxReceipt): Transaction {
+    return this.recordTx(state, { ...receipt, status: "submitted", hash: null });
+  }
+
+  /** Settle an in-flight tx after the relay beat, applying the receipt's result. */
+  private async confirmTx(
+    state: MissionState,
+    txId: string,
+    receipt: TxReceipt,
+  ): Promise<void> {
+    await this.deps.clock.sleep(CONFIRM_MS);
+    this.updateTx(state, txId, {
+      status: receipt.status,
+      hash: receipt.hash,
+      relayerRef: receipt.relayerRef,
+      explorerUrl: receipt.explorerUrl,
+    });
+  }
+
+  private updateTx(
+    state: MissionState,
+    txId: string,
+    patch: Partial<Transaction>,
+  ): void {
+    const existing = state.transactions.get(txId);
+    if (!existing) return;
+    const updated: Transaction = {
+      ...existing,
+      ...patch,
+      updatedAt: this.deps.clock.now(),
+    };
+    state.transactions.set(txId, updated);
+    this.publish(state, "transaction.updated", updated);
   }
 
   private setMissionStatus(state: MissionState, status: MissionStatus): void {
