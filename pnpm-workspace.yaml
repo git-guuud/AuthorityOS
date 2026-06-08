@@ -1,0 +1,11 @@
+packages:
+  - "shared"
+  - "orchestrator"
+  - "web"
+allowBuilds:
+  bufferutil: true
+  esbuild: true
+  keccak: true
+  sharp: true
+  unrs-resolver: true
+  utf-8-validate: true

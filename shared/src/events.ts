@@ -1,0 +1,64 @@
+/**
+ * AuthorityOS — event protocol.
+ *
+ * The orchestrator emits an event on EVERY authority change; the web client
+ * subscribes (SSE) and re-renders the live authority graph from these.
+ * Events are append-only and replayable — a mission can be reconstructed by
+ * folding its event log, which is also how the demo "replay" mode works.
+ */
+
+import type {
+  Agent,
+  Capability,
+  Delegation,
+  Mission,
+  Transaction,
+} from "./domain.js";
+
+export type AuthorityEventType =
+  | "mission.created"
+  | "mission.updated"
+  | "agent.spawned"
+  | "agent.updated"
+  | "agent.revoked"
+  | "delegation.created"
+  | "delegation.updated"
+  | "delegation.revoked"
+  | "capability.purchasing"
+  | "capability.acquired"
+  | "budget.spent"
+  | "transaction.updated";
+
+interface BaseEvent<T extends AuthorityEventType, P> {
+  /** Monotonic sequence number within a mission; lets clients detect gaps. */
+  seq: number;
+  type: T;
+  missionId: string;
+  at: string; // ISO datetime
+  payload: P;
+}
+
+export type AuthorityEvent =
+  | BaseEvent<"mission.created", Mission>
+  | BaseEvent<"mission.updated", Mission>
+  | BaseEvent<"agent.spawned", Agent>
+  | BaseEvent<"agent.updated", Agent>
+  | BaseEvent<"agent.revoked", { agentId: string }>
+  | BaseEvent<"delegation.created", Delegation>
+  | BaseEvent<"delegation.updated", Delegation>
+  | BaseEvent<"delegation.revoked", { delegationId: string }>
+  | BaseEvent<"capability.purchasing", Capability>
+  | BaseEvent<"capability.acquired", Capability>
+  | BaseEvent<
+      "budget.spent",
+      { agentId: string; amount: string; reason: string }
+    >
+  | BaseEvent<"transaction.updated", Transaction>;
+
+/** Narrowing helper for client-side reducers. */
+export function isEventType<T extends AuthorityEventType>(
+  event: AuthorityEvent,
+  type: T,
+): event is Extract<AuthorityEvent, { type: T }> {
+  return event.type === type;
+}
