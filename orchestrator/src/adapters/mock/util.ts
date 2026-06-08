@@ -6,14 +6,8 @@
  * └──────────────────────────────────────────────────────────────────────────┘
  */
 
-import { randomBytes } from "node:crypto";
-import type { Address, TxKind } from "@authorityos/shared";
+import type { TxKind } from "@authorityos/shared";
 import type { TxReceipt } from "../../ports/index.js";
-
-/** A random, well-formed (but meaningless) 20-byte address. */
-export function randomAddress(): Address {
-  return `0x${randomBytes(20).toString("hex")}` as Address;
-}
 
 /** A confirmed, clearly-mocked tx receipt for the given kind. */
 export function mockTxReceipt(kind: TxKind): TxReceipt {

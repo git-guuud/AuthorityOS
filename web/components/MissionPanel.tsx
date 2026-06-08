@@ -3,7 +3,8 @@
 import { useState } from "react";
 import { useAccount } from "wagmi";
 import type { Mission } from "@authorityos/shared";
-import { createMission } from "@/lib/orchestrator";
+import { createMission, usdcToSmallestUnit } from "@/lib/orchestrator";
+import { DEMO_MISSION } from "@/lib/demoMission";
 
 const STATUS_LABEL: Record<Mission["status"], string> = {
   draft: "Draft",
@@ -32,27 +33,39 @@ export function MissionPanel({
   onMissionCreated: (mission: Mission) => void;
 }) {
   const { address, isConnected } = useAccount();
-  const [goal, setGoal] = useState(
-    "Research the 2026 NFT gaming market and draft a launch brief.",
-  );
-  const [budgetUsdc, setBudgetUsdc] = useState("50");
+  const [goal, setGoal] = useState<string>(DEMO_MISSION.goal);
+  const [budgetUsdc, setBudgetUsdc] = useState<string>(DEMO_MISSION.budgetUsdc);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  async function onSubmit() {
+  async function launch(missionGoal: string, missionBudgetUsdc: string) {
     if (!address) return;
     setSubmitting(true);
     setError(null);
     try {
-      // USDC has 6 decimals; budget stored in smallest unit.
-      const budget = (BigInt(Math.round(Number(budgetUsdc) * 1e6))).toString();
-      const created = await createMission({ goal, budget, rootAccount: address });
+      const budget = usdcToSmallestUnit(missionBudgetUsdc);
+      const created = await createMission({
+        goal: missionGoal,
+        budget,
+        rootAccount: address,
+      });
       onMissionCreated(created);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Failed to create mission");
     } finally {
       setSubmitting(false);
     }
+  }
+
+  const onSubmit = () => launch(goal, budgetUsdc);
+
+  // One-click reproducible demo: reset the form to the canonical mission and
+  // launch it, so every demo run starts from identical inputs and renders the
+  // same known-good graph.
+  function runSampleMission() {
+    setGoal(DEMO_MISSION.goal);
+    setBudgetUsdc(DEMO_MISSION.budgetUsdc);
+    void launch(DEMO_MISSION.goal, DEMO_MISSION.budgetUsdc);
   }
 
   const running =
@@ -105,6 +118,15 @@ export function MissionPanel({
             : running
               ? "Mission in progress"
               : "Launch mission"}
+      </button>
+
+      <button
+        onClick={runSampleMission}
+        disabled={!isConnected || submitting || running}
+        className="-mt-2 text-xs text-slate-400 underline-offset-2 transition hover:text-authority hover:underline disabled:opacity-40 disabled:hover:no-underline"
+        title="Reset to the canonical mission and launch — reproducible demo"
+      >
+        ✨ Run sample mission
       </button>
 
       {error && <p className="text-xs text-revoke">{error}</p>}

@@ -10,6 +10,20 @@ export interface CreateMissionInput {
   rootAccount: string;
 }
 
+/** USDC has 6 decimals. */
+const USDC_DECIMALS = 6;
+
+/**
+ * Convert a human USDC amount (e.g. "50", "1.5") to its smallest-unit string
+ * (6dp), the form the orchestrator and on-chain layer use. Sub-unit precision is
+ * rounded to the nearest unit. Returns "0" for blank/invalid input.
+ */
+export function usdcToSmallestUnit(usdc: string): string {
+  const n = Number(usdc);
+  if (!Number.isFinite(n) || n <= 0) return "0";
+  return BigInt(Math.round(n * 10 ** USDC_DECIMALS)).toString();
+}
+
 export async function createMission(
   input: CreateMissionInput,
 ): Promise<Mission> {
