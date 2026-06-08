@@ -59,6 +59,40 @@ export class Store {
       transactions: [...s.transactions.values()],
     };
   }
+
+  /**
+   * Find a transaction by the relayer's id for it — how the 1Shot webhook
+   * receiver correlates an inbound status update back to a recorded tx.
+   * Linear scan across missions; fine at demo scale (single process, few txs).
+   */
+  findTransactionByRelayerRef(
+    relayerRef: string,
+  ): { missionId: string; tx: Transaction } | undefined {
+    for (const [missionId, s] of this.missions) {
+      for (const tx of s.transactions.values()) {
+        if (tx.relayerRef === relayerRef) return { missionId, tx };
+      }
+    }
+    return undefined;
+  }
+
+  /** Patch a recorded transaction in place; returns the updated tx, or undefined. */
+  updateTransaction(
+    missionId: string,
+    txId: string,
+    patch: Partial<Transaction>,
+  ): Transaction | undefined {
+    const s = this.missions.get(missionId);
+    const tx = s?.transactions.get(txId);
+    if (!s || !tx) return undefined;
+    const updated: Transaction = {
+      ...tx,
+      ...patch,
+      updatedAt: new Date().toISOString(),
+    };
+    s.transactions.set(txId, updated);
+    return updated;
+  }
 }
 
 export const store = new Store();

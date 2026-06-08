@@ -5,6 +5,7 @@ import { eventBus } from "./eventBus.js";
 import { store } from "./store.js";
 import { createMockPorts } from "./adapters/mock/index.js";
 import { OrchestrationEngine, SequentialIds, SystemClock } from "./engine/index.js";
+import { oneShotWebhookHandler } from "./webhooks/oneshot.js";
 
 const PORT = Number(process.env.ORCHESTRATOR_PORT ?? 4000);
 
@@ -26,6 +27,22 @@ app.use(express.json());
 app.get("/health", (_req, res) => {
   res.json({ ok: true, service: "authorityos-orchestrator" });
 });
+
+/**
+ * 1Shot relayer webhook: signed transaction-status updates pushed here (the
+ * `destinationUrl` we register per relayed tx). Verifies the Ed25519 signature,
+ * correlates to the recorded transaction via `relayerRef`, and emits a
+ * `transaction.updated` event so the graph reflects real confirmations. No-op
+ * until a real relay sets `relayerRef` (mock txs have none). See webhooks/oneshot.
+ */
+app.post(
+  "/webhooks/1shot",
+  oneShotWebhookHandler({
+    store,
+    events: eventBus,
+    publicKeyB64: process.env.ONESHOT_WEBHOOK_PUBLIC_KEY,
+  }),
+);
 
 /** List missions (snapshots without sub-collections). */
 app.get("/missions", (_req, res) => {
