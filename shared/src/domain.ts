@@ -157,3 +157,20 @@ export interface Transaction {
   createdAt: ISODateTime;
   updatedAt: ISODateTime;
 }
+
+// ─── Snapshot (point-in-time authority graph) ────────────────────────────────
+
+/**
+ * A point-in-time projection of a mission's full authority graph, served by
+ * `GET /missions/:id`. A client seeds its live graph from this and then folds
+ * the SSE event stream on top — so a fresh client (or a page reload mid-mission)
+ * rebuilds the graph instead of starting blank. Shared verbatim between the
+ * orchestrator (which builds it from its store) and the web client.
+ */
+export interface MissionSnapshot {
+  mission: Mission;
+  agents: Agent[];
+  delegations: Delegation[];
+  capabilities: Capability[];
+  transactions: Transaction[];
+}

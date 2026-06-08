@@ -3,8 +3,11 @@ import type {
   Capability,
   Delegation,
   Mission,
+  MissionSnapshot,
   Transaction,
 } from "@authorityos/shared";
+
+export type { MissionSnapshot };
 
 /**
  * In-memory mission state. The authority graph for a mission is reconstructable
@@ -20,14 +23,6 @@ export interface MissionState {
   delegations: Map<string, Delegation>;
   capabilities: Map<string, Capability>;
   transactions: Map<string, Transaction>;
-}
-
-export interface MissionSnapshot {
-  mission: Mission;
-  agents: Agent[];
-  delegations: Delegation[];
-  capabilities: Capability[];
-  transactions: Transaction[];
 }
 
 export class Store {

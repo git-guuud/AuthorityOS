@@ -1,15 +1,16 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import type {
   Agent,
   AuthorityEvent,
   Capability,
   Delegation,
   Mission,
+  MissionSnapshot,
   Transaction,
 } from "@authorityos/shared";
-import { ORCHESTRATOR_URL } from "./orchestrator";
+import { fetchMissionSnapshot, ORCHESTRATOR_URL } from "./orchestrator";
 
 /**
  * A transient "money just moved" signal. The graph watches this to pulse the
@@ -45,6 +46,24 @@ const empty = (): AuthorityGraphState => ({
   lastSpend: null,
   connected: false,
 });
+
+/**
+ * Builds graph state from a `GET /missions/:id` snapshot — the base a client
+ * folds the live SSE stream on top of. `lastSpend` stays null (spend pulses are
+ * transient and only fire from the live stream); `connected` defaults to false
+ * and is supplied by the live socket once it's open.
+ */
+function seedFromSnapshot(snap: MissionSnapshot): AuthorityGraphState {
+  return {
+    mission: snap.mission,
+    agents: new Map(snap.agents.map((a) => [a.id, a])),
+    delegations: new Map(snap.delegations.map((d) => [d.id, d])),
+    capabilities: new Map(snap.capabilities.map((c) => [c.id, c])),
+    transactions: new Map(snap.transactions.map((t) => [t.id, t])),
+    lastSpend: null,
+    connected: false,
+  };
+}
 
 /**
  * Folds the orchestrator's SSE event stream into live authority-graph state.
@@ -112,23 +131,48 @@ function reduce(
   }
 }
 
+/**
+ * Live authority-graph state for a single mission.
+ *
+ * Scoping & snapshot-on-load: the stream is filtered to `missionId` (so a
+ * second mission never bleeds into this graph), and on (re)connect the graph is
+ * seeded from `GET /missions/:id` before any live event is applied — so a fresh
+ * client or a page reload mid-mission rebuilds from the snapshot and keeps
+ * updating live. Changing `missionId` resets the graph cleanly.
+ *
+ * Ordering is race-free: we open the socket first and buffer frames, fetch the
+ * snapshot, then seed and drain the buffer on top. Any event published between
+ * the snapshot being taken and the socket opening is in the buffer, so nothing
+ * is lost or double-applied (the reducer is keyed by id — last write wins).
+ */
 export function useAuthorityGraph(missionId?: string): AuthorityGraphState {
   const [state, setState] = useState<AuthorityGraphState>(empty);
-  const stateRef = useRef(state);
-  stateRef.current = state;
 
   useEffect(() => {
+    // Reset whenever the selected mission changes (or clears).
+    setState(empty);
+    if (!missionId) return;
+
+    let cancelled = false;
+    let seeded = false;
+    const buffer: AuthorityEvent[] = [];
+
     const url = new URL(`${ORCHESTRATOR_URL}/events`);
-    if (missionId) url.searchParams.set("missionId", missionId);
+    url.searchParams.set("missionId", missionId);
     const es = new EventSource(url.toString());
 
-    es.onopen = () =>
-      setState((s) => ({ ...s, connected: true }));
+    es.onopen = () => setState((s) => ({ ...s, connected: true }));
     es.onerror = () => setState((s) => ({ ...s, connected: false }));
 
     const onMessage = (e: MessageEvent) => {
       try {
         const event = JSON.parse(e.data) as AuthorityEvent;
+        // Until the snapshot seeds the base, hold live frames so they apply
+        // *after* it — never before.
+        if (!seeded) {
+          buffer.push(event);
+          return;
+        }
         setState((s) => reduce(s, event));
       } catch {
         // ignore malformed frame
@@ -152,7 +196,26 @@ export function useAuthorityGraph(missionId?: string): AuthorityGraphState {
     ];
     for (const t of types) es.addEventListener(t, onMessage);
 
+    // Seed from the snapshot, then fold the buffered (and all subsequent) live
+    // frames on top. A missing snapshot (404 / not-yet-stored) is fine — we
+    // just start from the live stream.
+    fetchMissionSnapshot(missionId)
+      .then((snap) => snap)
+      .catch(() => null)
+      .then((snap) => {
+        if (cancelled) return;
+        setState((s) => {
+          let next = snap ? seedFromSnapshot(snap) : empty();
+          next.connected = s.connected;
+          for (const event of buffer) next = reduce(next, event);
+          return next;
+        });
+        buffer.length = 0;
+        seeded = true;
+      });
+
     return () => {
+      cancelled = true;
       for (const t of types) es.removeEventListener(t, onMessage);
       es.close();
     };
@@ -162,4 +225,8 @@ export function useAuthorityGraph(missionId?: string): AuthorityGraphState {
 }
 
 /** Reset helper used when starting a fresh mission. */
-export { empty as emptyAuthorityGraphState, reduce as reduceAuthorityEvent };
+export {
+  empty as emptyAuthorityGraphState,
+  reduce as reduceAuthorityEvent,
+  seedFromSnapshot as seedAuthorityGraphFromSnapshot,
+};

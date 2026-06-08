@@ -24,9 +24,12 @@ export interface MissionStats {
 export function MissionPanel({
   mission,
   stats,
+  onMissionCreated,
 }: {
   mission: Mission | null;
   stats: MissionStats;
+  /** Fired with the freshly-created mission so the parent can scope the graph. */
+  onMissionCreated: (mission: Mission) => void;
 }) {
   const { address, isConnected } = useAccount();
   const [goal, setGoal] = useState(
@@ -43,7 +46,8 @@ export function MissionPanel({
     try {
       // USDC has 6 decimals; budget stored in smallest unit.
       const budget = (BigInt(Math.round(Number(budgetUsdc) * 1e6))).toString();
-      await createMission({ goal, budget, rootAccount: address });
+      const created = await createMission({ goal, budget, rootAccount: address });
+      onMissionCreated(created);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Failed to create mission");
     } finally {

@@ -5,11 +5,13 @@ import type {
   Capability,
   Delegation,
   Mission,
+  MissionSnapshot,
   Transaction,
 } from "@authorityos/shared";
 import {
   emptyAuthorityGraphState,
   reduceAuthorityEvent as reduce,
+  seedAuthorityGraphFromSnapshot as seed,
 } from "./useAuthorityGraph";
 
 // ─── Fixtures ─────────────────────────────────────────────────────────────────
@@ -100,6 +102,17 @@ function transaction(p: Partial<Transaction> & Pick<Transaction, "id">): Transac
     mocked: true,
     createdAt: AT,
     updatedAt: AT,
+    ...p,
+  };
+}
+
+function snapshot(p: Partial<MissionSnapshot> = {}): MissionSnapshot {
+  return {
+    mission: mission(),
+    agents: [],
+    delegations: [],
+    capabilities: [],
+    transactions: [],
     ...p,
   };
 }
@@ -263,5 +276,63 @@ describe("reduceAuthorityEvent", () => {
       expect(final.transactions.size).toBe(1);
       expect(final.lastSpend?.seq).toBe(11);
     });
+  });
+});
+
+describe("seedAuthorityGraphFromSnapshot", () => {
+  it("rebuilds maps keyed by id from a snapshot", () => {
+    const s = seed(
+      snapshot({
+        mission: mission({ status: "executing" }),
+        agents: [agent({ id: "root", kind: "root" }), agent({ id: "mgr", kind: "manager" })],
+        delegations: [delegation({ id: "d1", fromAgentId: "root", toAgentId: "mgr" })],
+        capabilities: [capability({ id: "c1", status: "acquired" })],
+        transactions: [transaction({ id: "t1", kind: "delegation" })],
+      }),
+    );
+
+    expect(s.mission?.status).toBe("executing");
+    expect(s.agents.get("mgr")?.kind).toBe("manager");
+    expect(s.delegations.get("d1")?.toAgentId).toBe("mgr");
+    expect(s.capabilities.get("c1")?.status).toBe("acquired");
+    expect(s.transactions.get("t1")?.kind).toBe("delegation");
+  });
+
+  it("starts with no spend pulse and disconnected (the live socket sets both)", () => {
+    const s = seed(snapshot());
+    expect(s.lastSpend).toBeNull();
+    expect(s.connected).toBe(false);
+    expect(s.agents.size).toBe(0);
+  });
+
+  it("folds live events on top of a seeded snapshot — the reload path", () => {
+    // Reload mid-mission: snapshot captures state so far, then the live stream
+    // continues from where it left off.
+    const base = seed(
+      snapshot({
+        mission: mission({ status: "executing" }),
+        agents: [agent({ id: "res", role: "Research Agent" })],
+        delegations: [delegation({ id: "d2", toAgentId: "res", status: "active" })],
+      }),
+    );
+
+    const later: AuthorityEvent[] = [
+      event("delegation.revoked", { delegationId: "d2" }, 20),
+      event("agent.revoked", { agentId: "res" }, 21),
+      event("mission.updated", mission({ status: "completed" }), 22),
+    ];
+    const final = later.reduce(reduce, base);
+
+    expect(final.mission?.status).toBe("completed");
+    expect(final.delegations.get("d2")?.status).toBe("revoked");
+    expect(final.agents.get("res")?.status).toBe("revoked");
+  });
+
+  it("a fresh seed does not alias the previous graph's collections (clean reset)", () => {
+    const a = seed(snapshot({ agents: [agent({ id: "a1" })] }));
+    const b = seed(snapshot({ agents: [agent({ id: "b1" })] }));
+    expect(a.agents).not.toBe(b.agents);
+    expect(b.agents.has("a1")).toBe(false);
+    expect(b.agents.has("b1")).toBe(true);
   });
 });

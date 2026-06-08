@@ -1,12 +1,31 @@
 "use client";
 
-import { useMemo } from "react";
+import { useEffect, useMemo, useState } from "react";
+import type { Mission } from "@authorityos/shared";
 import { AuthorityGraph } from "@/components/AuthorityGraph";
 import { ConnectWallet } from "@/components/ConnectWallet";
 import { MissionPanel } from "@/components/MissionPanel";
 import { useAuthorityGraph } from "@/lib/useAuthorityGraph";
 
+// Survives a page reload so the graph can re-scope to the in-flight mission and
+// rebuild it from the orchestrator snapshot instead of starting blank.
+const CURRENT_MISSION_KEY = "authorityos.currentMissionId";
+
 export default function Home() {
+  // The mission the graph is scoped to. Restored from the last session on mount
+  // (client-only — avoids touching localStorage during SSR).
+  const [missionId, setMissionId] = useState<string | undefined>(undefined);
+
+  useEffect(() => {
+    const saved = localStorage.getItem(CURRENT_MISSION_KEY);
+    if (saved) setMissionId(saved);
+  }, []);
+
+  function onMissionCreated(created: Mission) {
+    localStorage.setItem(CURRENT_MISSION_KEY, created.id);
+    setMissionId(created.id);
+  }
+
   const {
     mission,
     agents,
@@ -15,7 +34,7 @@ export default function Home() {
     transactions,
     lastSpend,
     connected,
-  } = useAuthorityGraph();
+  } = useAuthorityGraph(missionId);
 
   // Live mission aggregates. Spend only ever lands on the buying agent's
   // budget (x402 purchases), so summing every agent's `spent` is the true
@@ -63,7 +82,11 @@ export default function Home() {
       </header>
 
       <div className="flex min-h-0 flex-1">
-        <MissionPanel mission={mission} stats={stats} />
+        <MissionPanel
+          mission={mission}
+          stats={stats}
+          onMissionCreated={onMissionCreated}
+        />
         <section className="relative min-w-0 flex-1">
           <AuthorityGraph
             agents={agents}
