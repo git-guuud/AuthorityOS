@@ -189,6 +189,19 @@ describe("reduceAuthorityEvent", () => {
       expect(s.capabilities.get("c1")?.status).toBe("acquired");
       expect(s.capabilities.get("c1")?.paymentTxId).toBe("tx9");
     });
+
+    it("records a capability blocked by the budget-cap guardrail as failed", () => {
+      const s = reduce(
+        emptyAuthorityGraphState(),
+        event(
+          "capability.failed",
+          capability({ id: "c2", status: "failed", paymentTxId: null }),
+          1,
+        ),
+      );
+      expect(s.capabilities.get("c2")?.status).toBe("failed");
+      expect(s.capabilities.get("c2")?.paymentTxId).toBeNull();
+    });
   });
 
   describe("transactions", () => {

@@ -83,9 +83,12 @@ function AgentDetail({
   const { allocated, spent, remaining } = agent.budget;
   const pctSpent =
     Number(allocated) > 0 ? (Number(spent) / Number(allocated)) * 100 : 0;
-  const held = agent.capabilityIds
-    .map((id) => capabilities.get(id))
-    .filter((c): c is Capability => c != null);
+  // Every capability this agent attempted, by owner — so a purchase blocked by
+  // the budget-cap guardrail (status "failed") surfaces here too, not just the
+  // acquired ones tracked in `capabilityIds`.
+  const held = [...capabilities.values()].filter(
+    (c) => c.ownerAgentId === agent.id,
+  );
 
   return (
     <div className="flex flex-col gap-4 text-xs">
@@ -119,7 +122,7 @@ function AgentDetail({
 
       <Section title={`Capabilities (${held.length})`}>
         {held.length === 0 ? (
-          <p className="text-slate-600">None acquired.</p>
+          <p className="text-slate-600">None yet.</p>
         ) : (
           held.map((c) => (
             <div

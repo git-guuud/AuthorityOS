@@ -299,6 +299,34 @@ export class OrchestrationEngine {
     const { ports, clock, ids } = this.deps;
     const now = clock.now();
 
+    // Budget-ceiling guardrail. The agent's delegated authority carries an
+    // ERC-7710 budget-cap caveat, so an x402 payment that would exceed its
+    // remaining budget is rejected on-chain and never settles — a runaway agent
+    // cannot overspend the root grant. Enforce it here before attempting the
+    // purchase: record the capability as `failed`, charge nothing, and keep the
+    // mission running (the agent simply doesn't get this capability).
+    const buyer = state.agents.get(agent.id)!;
+    if (BigInt(action.price) > BigInt(buyer.budget.remaining)) {
+      const failed: Capability = {
+        id: ids.next("cap"),
+        missionId: state.mission.id,
+        ownerAgentId: agent.id,
+        name: action.name,
+        endpoint: action.endpoint,
+        price: action.price,
+        status: "failed",
+        paymentTxId: null,
+        createdAt: now,
+      };
+      state.capabilities.set(failed.id, failed);
+      this.publish(state, "capability.failed", failed);
+      console.warn(
+        `[engine] budget ceiling: ${buyer.role} cannot afford "${action.name}" ` +
+          `(price ${action.price} > remaining ${buyer.budget.remaining}); purchase blocked`,
+      );
+      return;
+    }
+
     const cap: Capability = {
       id: ids.next("cap"),
       missionId: state.mission.id,

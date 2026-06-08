@@ -26,6 +26,7 @@ export type AuthorityEventType =
   | "delegation.revoked"
   | "capability.purchasing"
   | "capability.acquired"
+  | "capability.failed"
   | "budget.spent"
   | "transaction.updated";
 
@@ -49,6 +50,8 @@ export type AuthorityEvent =
   | BaseEvent<"delegation.revoked", { delegationId: string }>
   | BaseEvent<"capability.purchasing", Capability>
   | BaseEvent<"capability.acquired", Capability>
+  /** A purchase blocked by the budget-cap guardrail (status: "failed"). */
+  | BaseEvent<"capability.failed", Capability>
   | BaseEvent<
       "budget.spent",
       { agentId: string; amount: string; reason: string }

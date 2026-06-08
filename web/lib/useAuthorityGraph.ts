@@ -103,7 +103,8 @@ function reduce(
       return { ...state, delegations };
     }
     case "capability.purchasing":
-    case "capability.acquired": {
+    case "capability.acquired":
+    case "capability.failed": {
       const capabilities = new Map(state.capabilities);
       capabilities.set(event.payload.id, event.payload);
       return { ...state, capabilities };
@@ -191,6 +192,7 @@ export function useAuthorityGraph(missionId?: string): AuthorityGraphState {
       "delegation.revoked",
       "capability.purchasing",
       "capability.acquired",
+      "capability.failed",
       "budget.spent",
       "transaction.updated",
     ];

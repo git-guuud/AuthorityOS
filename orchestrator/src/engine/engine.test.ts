@@ -135,6 +135,99 @@ describe("OrchestrationEngine (mock ports)", () => {
     expect(seqs).toEqual(expected);
   });
 
+  it("enforces the budget ceiling: an over-budget purchase is blocked, not charged", async () => {
+    const { store, events, log } = setup();
+    // Reasoning that makes the Research Agent attempt a purchase 1 unit beyond
+    // its delegated budget — the guardrail must reject it.
+    const ports = createMockPorts();
+    ports.reasoning.planAgentActions = ({ agentRole, budget }) => {
+      if (agentRole === "Research Agent") {
+        return Promise.resolve([
+          {
+            type: "buy-capability",
+            name: "Overpriced Oracle",
+            endpoint: "https://x402.mock/oracle",
+            price: (BigInt(budget.allocated) + 1n).toString(),
+          },
+        ]);
+      }
+      return Promise.resolve([
+        { type: "report-done", summary: `${agentRole} done` },
+      ]);
+    };
+    const engine = new OrchestrationEngine({
+      store,
+      events,
+      ports,
+      clock: fixedClock,
+      ids: countingIds(),
+    });
+    const mission = newMission();
+    store.create(mission);
+
+    await engine.runMission(mission);
+
+    const snap = store.snapshot(mission.id)!;
+
+    // The guardrail blocks the spend but does NOT fail the mission.
+    expect(snap.mission.status).toBe("completed");
+
+    // The capability is recorded as failed, with no payment.
+    expect(snap.capabilities).toHaveLength(1);
+    const cap = snap.capabilities[0]!;
+    expect(cap.status).toBe("failed");
+    expect(cap.paymentTxId).toBeNull();
+
+    // Nothing was charged against the Research Agent's budget.
+    const research = snap.agents.find((a) => a.role === "Research Agent")!;
+    expect(research.budget.spent).toBe("0");
+    expect(research.capabilityIds).toHaveLength(0);
+
+    // No x402 payment tx was ever relayed.
+    expect(snap.transactions.some((t) => t.kind === "x402-payment")).toBe(false);
+
+    // A capability.failed event surfaced for the live graph.
+    const failedEvents = log.filter((e) => e.type === "capability.failed");
+    expect(failedEvents).toHaveLength(1);
+  });
+
+  it("allows a purchase exactly at the budget ceiling (boundary)", async () => {
+    const { store, events } = setup();
+    const ports = createMockPorts();
+    ports.reasoning.planAgentActions = ({ agentRole, budget }) => {
+      if (agentRole === "Research Agent") {
+        return Promise.resolve([
+          {
+            type: "buy-capability",
+            name: "Exact-Budget Feed",
+            endpoint: "https://x402.mock/exact",
+            price: budget.allocated, // spend the entire delegated budget
+          },
+        ]);
+      }
+      return Promise.resolve([
+        { type: "report-done", summary: `${agentRole} done` },
+      ]);
+    };
+    const engine = new OrchestrationEngine({
+      store,
+      events,
+      ports,
+      clock: fixedClock,
+      ids: countingIds(),
+    });
+    const mission = newMission();
+    store.create(mission);
+
+    await engine.runMission(mission);
+
+    const snap = store.snapshot(mission.id)!;
+    const cap = snap.capabilities[0]!;
+    expect(cap.status).toBe("acquired");
+    const research = snap.agents.find((a) => a.role === "Research Agent")!;
+    expect(research.budget.remaining).toBe("0");
+  });
+
   it("records a failure as mission.status = failed", async () => {
     const { store, events } = setup();
     // Engine whose reasoning port throws during planning.
