@@ -1,26 +1,23 @@
 /**
- * REAL ReasoningPort — Claude (Anthropic) drives the Manager + agent planning.
+ * Provider-agnostic ReasoningPort core — the real "operating system for
+ * organizational design" brain, independent of which LLM runs it.
  *
- * This is the genuine "operating system for organizational design": given a
- * (goal, budget) Claude designs the institution, and given a single agent's
- * subtask it decides that agent's next moves. Unlike the mock, the plan is
- * actually reasoned from the goal — nothing is hard-coded.
+ * Given a (goal, budget) the Manager designs the institution; given a single
+ * agent's subtask it decides that agent's next moves. The plan is genuinely
+ * reasoned from the goal — nothing is hard-coded.
  *
- * Design notes:
- *  - Claude returns budget *shares* (fractions), never raw base-unit amounts.
- *    We compute the on-chain `TokenAmount` deterministically here (basis-point
- *    math on bigint), so budgets are exact and the model can't emit absurd
- *    integers. Mirrors the mock's `pct` and the Venice spike's `budgetShare`.
- *  - Output is constrained by a strict JSON schema (Anthropic structured
- *    outputs), then defensively validated and mapped to the port types — this
- *    is the Day-4 "strict JSON action schema → deterministic engine actions"
- *    requirement.
- *  - The network call is injected ({@link StructuredLLM}) so the mapping logic
- *    is unit-tested without hitting the API.
+ * The LLM is injected as a {@link StructuredLLM} (a JSON-schema-constrained
+ * completion). VeniceLLM implements it (see ./venice) — swapping the LLM
+ * transport never touches this file, the schemas, the budget math, or the
+ * mappers. That is the entire point of the seam.
  *
- * NOTE: this is the brain only. It returns no TxReceipts and does no on-chain
- * work — the capability `endpoint` it emits stays `x402.mock/*` because the
- * payment/x402 side is still stubbed (Day 5). The reasoning itself is real.
+ * Budget discipline: the LLM returns budget *shares* (fractions), never raw
+ * base-unit amounts. We compute the on-chain `TokenAmount` here (basis-point
+ * bigint math), so budgets are exact and the model can't emit absurd integers.
+ *
+ * NOTE: this is the brain only — no TxReceipts, no chain work. The capability
+ * `endpoint` it emits stays `x402.mock/*` because the payment/x402 side is still
+ * stubbed (Day 5). The reasoning itself is real.
  */
 
 import type { TokenAmount } from "@authorityos/shared";
@@ -32,7 +29,7 @@ import type {
   ReasoningPort,
 } from "../../ports/index.js";
 
-/** Raised when Claude's (schema-constrained) output still fails validation. */
+/** Raised when an LLM's (schema-constrained) output still fails validation. */
 export class ReasoningError extends Error {
   constructor(message: string) {
     super(message);
@@ -66,7 +63,7 @@ function mockEndpoint(name: string): string {
 
 // ─── JSON schemas handed to the model (structured outputs) ────────────────────
 
-const ORG_PLAN_SCHEMA = {
+export const ORG_PLAN_SCHEMA = {
   type: "object",
   additionalProperties: false,
   properties: {
@@ -100,7 +97,7 @@ const ORG_PLAN_SCHEMA = {
   required: ["summary", "specialists"],
 } as const;
 
-const AGENT_ACTIONS_SCHEMA = {
+export const AGENT_ACTIONS_SCHEMA = {
   type: "object",
   additionalProperties: false,
   properties: {
@@ -115,7 +112,11 @@ const AGENT_ACTIONS_SCHEMA = {
             additionalProperties: false,
             properties: {
               type: { type: "string", enum: ["buy-capability"] },
-              name: { type: "string", description: "Capability to purchase via x402." },
+              name: {
+                type: "string",
+                description:
+                  'The concrete external data feed / API / paid service to purchase, named as a product — e.g. "Premium NFT Market Data Feed". NOT the payment method; never "x402".',
+              },
               priceShare: {
                 type: "number",
                 description: "Fraction (0–1) of this agent's budget to spend on it.",
@@ -166,7 +167,7 @@ interface RawOrgPlan {
 }
 
 /**
- * Map Claude's org plan onto {@link OrgPlan}. The Manager holds the full mission
+ * Map an LLM's org plan onto {@link OrgPlan}. The Manager holds the full mission
  * budget (it sub-allocates below). Specialist budgets are computed from their
  * shares; if shares sum to > 1 they're normalized so the Manager never
  * sub-delegates more authority than it holds.
@@ -210,7 +211,7 @@ interface RawAgentBudget {
 }
 
 /**
- * Map Claude's action list onto {@link AgentAction}[]. Prices/sub-budgets are
+ * Map an LLM's action list onto {@link AgentAction}[]. Prices/sub-budgets are
  * computed from shares of this agent's allocated budget. Guarantees the list
  * terminates with exactly one report-done (so the engine's spawn queue drains).
  */
@@ -275,7 +276,7 @@ export function mapAgentActions(
   return out.slice(0, doneIdx + 1);
 }
 
-// ─── The injected LLM seam + default Anthropic implementation ─────────────────
+// ─── The injected LLM seam ────────────────────────────────────────────────────
 
 export interface CompleteArgs {
   system: string;
@@ -289,54 +290,7 @@ export interface StructuredLLM {
   complete(args: CompleteArgs): Promise<unknown>;
 }
 
-/**
- * Default {@link StructuredLLM} backed by Anthropic. Uses structured outputs
- * (`output_config.format`) so the response is guaranteed to match the schema,
- * with one retry for transient blips. Reads `ANTHROPIC_API_KEY` from the env.
- */
-export class AnthropicLLM implements StructuredLLM {
-  constructor(
-    private readonly model = process.env.ANTHROPIC_MODEL || "claude-opus-4-8",
-  ) {}
-
-  async complete(args: CompleteArgs): Promise<unknown> {
-    const { default: Anthropic } = await import("@anthropic-ai/sdk");
-    const client = new Anthropic(); // reads ANTHROPIC_API_KEY
-
-    const params = {
-      model: this.model,
-      max_tokens: 2048,
-      thinking: { type: "adaptive" },
-      output_config: {
-        effort: "medium",
-        format: { type: "json_schema", name: args.schemaName, schema: args.schema },
-      },
-      system: args.system,
-      messages: [{ role: "user", content: args.user }],
-      // output_config's typing varies across SDK minors; cast locally.
-    } as unknown as Parameters<typeof client.messages.create>[0];
-
-    let lastErr: unknown;
-    for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        const res = await client.messages.create(params);
-        const content = "content" in res ? res.content : [];
-        const block = content.find((b) => b.type === "text");
-        if (block && "text" in block && typeof block.text === "string") {
-          return JSON.parse(block.text);
-        }
-        throw new ReasoningError("Claude returned no text content");
-      } catch (err) {
-        lastErr = err;
-      }
-    }
-    throw new ReasoningError(
-      `Claude reasoning failed after retry: ${String(lastErr)}`,
-    );
-  }
-}
-
-// ─── The adapter ──────────────────────────────────────────────────────────────
+// ─── The adapter (provider-agnostic; the LLM is injected) ─────────────────────
 
 const ORG_SYSTEM =
   "You are the Manager Agent in AuthorityOS — an operating system for organizational design. " +
@@ -346,14 +300,20 @@ const ORG_SYSTEM =
   "and purposeful. Reply only via the provided schema.";
 
 const ACTIONS_SYSTEM =
-  "You are a specialist agent in AuthorityOS deciding your next moves for your subtask. " +
-  "You may buy a capability via x402 (when you hit a gap real money/data would close), spawn a " +
-  "sub-agent and redelegate part of your budget (when the subtask deserves its own specialist), or " +
-  "report done. Prefer 0–2 actions, then report done. Spend/redelegate conservatively as fractions " +
+  "You are a specialist agent in AuthorityOS deciding your next moves for your subtask. Your options: " +
+  "(1) buy-capability — purchase a concrete external data feed, API, or paid service that closes a gap " +
+  "in your subtask. x402 is merely HOW you pay for it on-chain; the capability `name` must be the actual " +
+  'product (e.g. "Premium NFT Market Data Feed"), never the payment rail and never "x402". ' +
+  "(2) spawn-subagent — redelegate part of your budget when the subtask deserves its own specialist. " +
+  "(3) report-done. Prefer 0–2 actions, then report done. Spend/redelegate conservatively as fractions " +
   "of your own budget. Reply only via the provided schema.";
 
-export class ClaudeReasoningAdapter implements ReasoningPort {
-  constructor(private readonly llm: StructuredLLM = new AnthropicLLM()) {}
+/**
+ * The real ReasoningPort. Construct it with any {@link StructuredLLM} — see the
+ * thin {@link VeniceReasoningAdapter} subclass that wires the default transport.
+ */
+export class StructuredReasoningAdapter implements ReasoningPort {
+  constructor(protected readonly llm: StructuredLLM) {}
 
   async planOrg({ goal, budget }: PlanOrgInput): Promise<OrgPlan> {
     const raw = await this.llm.complete({

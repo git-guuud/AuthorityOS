@@ -1,0 +1,91 @@
+import { describe, expect, it, vi } from "vitest";
+import { ReasoningError } from "./core.js";
+import { VeniceLLM, VeniceReasoningAdapter } from "./venice.js";
+
+/** Build a fake `fetch` that returns Venice's OpenAI-shaped response. */
+function fakeFetch(content: unknown, init: { ok?: boolean; status?: number } = {}) {
+  const body = JSON.stringify({ choices: [{ message: { content: JSON.stringify(content) } }] });
+  return vi.fn(async () =>
+    new Response(body, { status: init.status ?? 200 }),
+  ) as unknown as typeof fetch;
+}
+
+const OPTS = { apiKey: "vk-test", model: "venice-test", baseUrl: "https://venice.test/v1" };
+
+describe("VeniceLLM (fake fetch — no network)", () => {
+  it("POSTs the OpenAI-compatible body and parses the JSON-string content", async () => {
+    const fetchImpl = fakeFetch({ summary: "ok", specialists: [] });
+    const llm = new VeniceLLM({ ...OPTS, fetchImpl });
+
+    const out = await llm.complete({
+      system: "sys",
+      user: "usr",
+      schema: { type: "object" },
+      schemaName: "org_plan",
+    });
+
+    expect(out).toEqual({ summary: "ok", specialists: [] });
+
+    const mock = fetchImpl as unknown as ReturnType<typeof vi.fn>;
+    const [url, req] = mock.mock.calls[0]!;
+    expect(url).toBe("https://venice.test/v1/chat/completions");
+    expect(req.headers.Authorization).toBe("Bearer vk-test");
+    const sent = JSON.parse(req.body as string);
+    expect(sent.model).toBe("venice-test");
+    expect(sent.response_format).toEqual({
+      type: "json_schema",
+      json_schema: { name: "org_plan", schema: { type: "object" } },
+    });
+    expect(sent.messages).toEqual([
+      { role: "system", content: "sys" },
+      { role: "user", content: "usr" },
+    ]);
+  });
+
+  it("throws a ReasoningError on a non-2xx Venice response", async () => {
+    const fetchImpl = vi.fn(async () =>
+      new Response("Insufficient balance", { status: 402 }),
+    ) as unknown as typeof fetch;
+    const llm = new VeniceLLM({ ...OPTS, fetchImpl });
+    await expect(
+      llm.complete({ system: "s", user: "u", schema: {}, schemaName: "org_plan" }),
+    ).rejects.toThrow(/Venice HTTP 402/);
+  });
+
+  it("requires VENICE_API_KEY and VENICE_MODEL", async () => {
+    const fetchImpl = fakeFetch({});
+    await expect(
+      new VeniceLLM({ model: "m", fetchImpl }).complete({
+        system: "s",
+        user: "u",
+        schema: {},
+        schemaName: "x",
+      }),
+    ).rejects.toThrow(/VENICE_API_KEY/);
+    await expect(
+      new VeniceLLM({ apiKey: "k", fetchImpl }).complete({
+        system: "s",
+        user: "u",
+        schema: {},
+        schemaName: "x",
+      }),
+    ).rejects.toThrow(/VENICE_MODEL/);
+  });
+
+  it("drives the full adapter through Venice onto the port types", async () => {
+    const fetchImpl = fakeFetch({
+      summary: "Venice-designed org.",
+      specialists: [{ role: "Research Agent", objective: "gather", budgetShare: 0.5 }],
+    });
+    const adapter = new VeniceReasoningAdapter(new VeniceLLM({ ...OPTS, fetchImpl }));
+
+    const plan = await adapter.planOrg({ goal: "g", budget: "40000000" });
+
+    expect(plan.summary).toBe("Venice-designed org.");
+    expect(plan.specialists[0]).toEqual({
+      role: "Research Agent",
+      objective: "gather",
+      budget: "20000000", // 50% of 40 USDC
+    });
+  });
+});

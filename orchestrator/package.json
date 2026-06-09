@@ -10,7 +10,7 @@
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run",
     "spike:venice": "tsx spikes/venice.ts",
-    "spike:claude": "tsx spikes/claude.ts",
+    "spike:reason": "tsx spikes/reason.ts",
     "spike:delegation": "tsx spikes/delegation.ts",
     "spike:redelegation": "tsx spikes/redelegation.ts",
     "spike:oneshot": "tsx spikes/oneshot.ts",
@@ -19,7 +19,6 @@
     "lint": "echo \"(orchestrator) no lint configured\" "
   },
   "dependencies": {
-    "@anthropic-ai/sdk": "^0.102.0",
     "@authorityos/shared": "workspace:*",
     "@metamask/delegation-toolkit": "^0.13.0",
     "cors": "^2.8.5",

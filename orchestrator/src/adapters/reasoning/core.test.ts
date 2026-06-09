@@ -1,13 +1,13 @@
 import { describe, expect, it } from "vitest";
 import type { Budget } from "@authorityos/shared";
 import {
-  ClaudeReasoningAdapter,
   ReasoningError,
+  StructuredReasoningAdapter,
   mapAgentActions,
   mapOrgPlan,
   type CompleteArgs,
   type StructuredLLM,
-} from "./reasoning.js";
+} from "./core.js";
 
 const MISSION_BUDGET = "50000000"; // 50 USDC (6dp)
 
@@ -75,9 +75,7 @@ describe("mapOrgPlan", () => {
 
   it("rejects malformed plans", () => {
     expect(() => mapOrgPlan(null, MISSION_BUDGET)).toThrow(ReasoningError);
-    expect(() => mapOrgPlan({ specialists: [] }, MISSION_BUDGET)).toThrow(
-      /summary/,
-    );
+    expect(() => mapOrgPlan({ specialists: [] }, MISSION_BUDGET)).toThrow(/summary/);
     expect(() =>
       mapOrgPlan({ summary: "ok", specialists: [] }, MISSION_BUDGET),
     ).toThrow(/non-empty/);
@@ -162,7 +160,7 @@ describe("mapAgentActions", () => {
   });
 });
 
-describe("ClaudeReasoningAdapter (fake LLM — no network)", () => {
+describe("StructuredReasoningAdapter (fake LLM — no network)", () => {
   /** Canned StructuredLLM that returns per-schema fixtures and records calls. */
   function fakeLLM(bySchema: Record<string, unknown>): {
     llm: StructuredLLM;
@@ -182,12 +180,10 @@ describe("ClaudeReasoningAdapter (fake LLM — no network)", () => {
     const { llm, calls } = fakeLLM({
       org_plan: {
         summary: "Research + write.",
-        specialists: [
-          { role: "Research Agent", objective: "gather", budgetShare: 0.6 },
-        ],
+        specialists: [{ role: "Research Agent", objective: "gather", budgetShare: 0.6 }],
       },
     });
-    const adapter = new ClaudeReasoningAdapter(llm);
+    const adapter = new StructuredReasoningAdapter(llm);
 
     const plan = await adapter.planOrg({ goal: "Launch brief", budget: MISSION_BUDGET });
 
@@ -212,7 +208,7 @@ describe("ClaudeReasoningAdapter (fake LLM — no network)", () => {
         ],
       },
     });
-    const adapter = new ClaudeReasoningAdapter(llm);
+    const adapter = new StructuredReasoningAdapter(llm);
 
     const actions = await adapter.planAgentActions({
       agentRole: "Research Agent",
@@ -233,7 +229,7 @@ describe("ClaudeReasoningAdapter (fake LLM — no network)", () => {
 
   it("propagates a ReasoningError when the model output is malformed", async () => {
     const { llm } = fakeLLM({ org_plan: { specialists: [] } });
-    const adapter = new ClaudeReasoningAdapter(llm);
+    const adapter = new StructuredReasoningAdapter(llm);
     await expect(
       adapter.planOrg({ goal: "x", budget: MISSION_BUDGET }),
     ).rejects.toThrow(ReasoningError);

@@ -6,9 +6,9 @@ import express from "express";
 import type { Mission } from "@authorityos/shared";
 import { eventBus } from "./eventBus.js";
 
-// Load secrets so the real adapters (e.g. Claude ReasoningPort) see their keys.
-// orchestrator/.env takes precedence; repo-root .env (the spikes' source of
-// truth) fills any gaps. dotenv never overrides already-set process env vars.
+// Load secrets so the real adapters (e.g. the Venice ReasoningPort) see their
+// keys. orchestrator/.env takes precedence; repo-root .env (the spikes' source
+// of truth) fills any gaps. dotenv never overrides already-set process env vars.
 const _envDir = dirname(fileURLToPath(import.meta.url));
 config({ path: resolve(_envDir, "../.env") });
 config({ path: resolve(_envDir, "../../.env") });
@@ -20,9 +20,9 @@ import { oneShotWebhookHandler } from "./webhooks/oneshot.js";
 const PORT = Number(process.env.ORCHESTRATOR_PORT ?? 4000);
 
 // The orchestration engine, wired via createPorts(): the ReasoningPort is REAL
-// (Claude, when ANTHROPIC_API_KEY / REASONING_PROVIDER=claude is set); the
-// on-chain ports remain MOCKED until Days 3 & 5. Selection is env-driven, so
-// swapping in Venice before the demo never touches this file. See adapters/.
+// (Venice, when VENICE_API_KEY / REASONING_PROVIDER=venice is set); the on-chain
+// ports remain MOCKED until Days 3 & 5. Selection is env-driven, so it never
+// touches this file. See adapters/.
 const engine = new OrchestrationEngine({
   store,
   events: eventBus,
