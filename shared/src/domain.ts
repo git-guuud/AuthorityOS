@@ -104,6 +104,14 @@ export interface Delegation {
   /** Budget ceiling encoded into this delegation. */
   budgetCap: TokenAmount;
   caveats: Caveat[];
+  /**
+   * On-chain reference for the signed ERC-7710 delegation (a hash of its
+   * signature), set by the real DelegationPort. The orchestrator keys the
+   * retained signed delegation by this, so `revoke()` can rebuild the exact
+   * struct to disable. `null` for mock/unsigned (e.g. the browser-signed root
+   * edge) delegations.
+   */
+  delegationRef: string | null;
   /** Tx that created this delegation on-chain (via 1Shot). */
   creationTxId: string | null;
   /** Tx that revoked it, once dissolved. */

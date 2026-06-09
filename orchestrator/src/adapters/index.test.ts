@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createPorts } from "./index.js";
-import { MockReasoningAdapter, MockIdentityAdapter } from "./mock/index.js";
+import { MockReasoningAdapter, MockIdentityAdapter, MockDelegationAdapter } from "./mock/index.js";
 import { VeniceReasoningAdapter } from "./reasoning/index.js";
-import { RealIdentityAdapter } from "./onchain/index.js";
+import { RealIdentityAdapter, RealDelegationAdapter } from "./onchain/index.js";
 
 /** createPorts() reads env to pick the reasoning brain — keep these isolated. */
 describe("createPorts (reasoning provider selection)", () => {
@@ -57,6 +57,7 @@ describe("createPorts (identity provider selection)", () => {
     delete process.env.REASONING_PROVIDER;
     delete process.env.VENICE_API_KEY;
     delete process.env.IDENTITY_PROVIDER;
+    delete process.env.DELEGATION_PROVIDER;
   });
   afterEach(() => {
     process.env = { ...saved };
@@ -78,5 +79,45 @@ describe("createPorts (identity provider selection)", () => {
     const ports = createPorts();
     expect(ports.reasoning).toBeInstanceOf(VeniceReasoningAdapter);
     expect(ports.identity).toBeInstanceOf(RealIdentityAdapter);
+  });
+});
+
+/** Delegation is selectable mock ↔ real; real delegation implies real identity. */
+describe("createPorts (delegation provider selection)", () => {
+  const saved = { ...process.env };
+
+  beforeEach(() => {
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    delete process.env.REASONING_PROVIDER;
+    delete process.env.VENICE_API_KEY;
+    delete process.env.IDENTITY_PROVIDER;
+    delete process.env.DELEGATION_PROVIDER;
+  });
+  afterEach(() => {
+    process.env = { ...saved };
+    vi.restoreAllMocks();
+  });
+
+  it("uses the real ERC-7710 + 1Shot delegation port when DELEGATION_PROVIDER=real", () => {
+    process.env.DELEGATION_PROVIDER = "real";
+    expect(createPorts().delegation).toBeInstanceOf(RealDelegationAdapter);
+  });
+
+  it("real delegation forces real identity (shared keystore — sign as the agent SAs)", () => {
+    process.env.DELEGATION_PROVIDER = "real";
+    const ports = createPorts();
+    expect(ports.identity).toBeInstanceOf(RealIdentityAdapter);
+    expect(ports.delegation).toBeInstanceOf(RealDelegationAdapter);
+  });
+
+  it("real identity alone leaves delegation mock", () => {
+    process.env.IDENTITY_PROVIDER = "real";
+    const ports = createPorts();
+    expect(ports.identity).toBeInstanceOf(RealIdentityAdapter);
+    expect(ports.delegation).toBeInstanceOf(MockDelegationAdapter);
+  });
+
+  it("defaults to the mock delegation when unset", () => {
+    expect(createPorts().delegation).toBeInstanceOf(MockDelegationAdapter);
   });
 });

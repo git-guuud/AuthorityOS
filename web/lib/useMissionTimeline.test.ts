@@ -100,6 +100,7 @@ describe("mergeTimelineEvents — seed log + live overlap", () => {
         status: "active",
         budgetCap: "1000000",
         caveats: [],
+        delegationRef: null,
         creationTxId: "tx1",
         revocationTxId: null,
         createdAt: AT,

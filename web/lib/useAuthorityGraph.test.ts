@@ -69,6 +69,7 @@ function delegation(p: Partial<Delegation> & Pick<Delegation, "id">): Delegation
     status: "active",
     budgetCap: "1000000",
     caveats: [],
+    delegationRef: null,
     creationTxId: "tx1",
     revocationTxId: null,
     createdAt: AT,

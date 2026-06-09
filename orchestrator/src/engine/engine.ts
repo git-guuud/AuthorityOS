@@ -299,6 +299,7 @@ export class OrchestrationEngine {
       toAgentId: agent.id,
       budgetCap: opts.budgetCap,
       caveats: opts.caveats,
+      delegationRef: receipt.delegationRef,
       creationTxId: tx.id,
     });
 
@@ -431,7 +432,12 @@ export class OrchestrationEngine {
     state: MissionState,
     partial: Pick<
       Delegation,
-      "fromAgentId" | "toAgentId" | "budgetCap" | "caveats" | "creationTxId"
+      | "fromAgentId"
+      | "toAgentId"
+      | "budgetCap"
+      | "caveats"
+      | "delegationRef"
+      | "creationTxId"
     >,
   ): Delegation {
     const now = this.deps.clock.now();
