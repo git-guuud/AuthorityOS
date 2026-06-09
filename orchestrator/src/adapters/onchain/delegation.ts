@@ -24,11 +24,14 @@
  *     the 1Shot execution id as `relayerRef`; the webhook receiver flips it to
  *     `confirmed` when the relayer reports back.
  *
- * Each delegation is signed as an independent ROOT_AUTHORITY-rooted grant (the
- * `spike:delegation` shape). True parent-chaining (`authority = hash(parent)`,
- * the `spike:redelegation` shape) needs the parent's signed delegation threaded
- * through the port interface — a follow-up enhancement; it does not change that
- * each signature here is a real ERC-7710 delegation.
+ * Delegations are PARENT-CHAINED (the `spike:redelegation` shape). The first
+ * edge — root → Manager — is a ROOT_AUTHORITY grant (signed in the browser,
+ * Option A). Every edge after it chains to the delegator's own inbound
+ * delegation: `createDelegation({ parentDelegation })` sets `authority =
+ * hash(parent)`, so the grant is a genuine *subset* of authority the delegator
+ * actually holds, not a fresh root grant minted out of thin air. We retain each
+ * delegate's full chain (leaf → … → root) so a redemption can present the whole
+ * authority path back to the root Smart Account whose USDC moves.
  */
 
 import { keccak256, type Hex, type Address as ViemAddress } from "viem";
@@ -107,11 +110,14 @@ export class RealDelegationAdapter
    */
   private readonly preSignedEdges = new Map<string, SignedDelegation>();
   /**
-   * delegate address (lowercased) → its inbound signed delegation. The real
-   * x402 PaymentPort looks an agent up here to redeem its delegation when it
-   * pays (Option A — {@link buildRedemption}).
+   * delegate address (lowercased) → its full authority chain, ordered leaf → root
+   * (the delegate's own inbound delegation first, then its parent, … , ending in
+   * the ROOT_AUTHORITY grant). Built up as edges are signed: each new grant
+   * prepends itself to its delegator's chain. The real x402 PaymentPort looks an
+   * agent up here to redeem the *whole* chain when it pays (Option A —
+   * {@link buildRedemption}), so the spend traces back to the root's funds.
    */
-  private readonly byDelegate = new Map<string, SignedDelegation>();
+  private readonly chainByDelegate = new Map<string, SignedDelegation[]>();
 
   constructor(
     private readonly keystore: AgentKeystore,
@@ -156,7 +162,9 @@ export class RealDelegationAdapter
       edgeKey(wire.delegator, wire.delegate),
       signedDelegation,
     );
-    this.byDelegate.set(wire.delegate.toLowerCase(), signedDelegation);
+    // Root of the authority tree: the Manager's chain is just this one grant,
+    // and every edge the Manager later signs chains onto it.
+    this.chainByDelegate.set(wire.delegate.toLowerCase(), [signedDelegation]);
     console.log(
       `[delegation] ingested browser-signed root delegation ` +
         `${wire.delegator} → ${wire.delegate} (ref ${delegationRef.slice(0, 12)}…)`,
@@ -207,10 +215,21 @@ export class RealDelegationAdapter
       };
     }
 
+    // Parent-chaining (the `spike:redelegation` shape): if the delegator itself
+    // holds an inbound delegation, chain this grant onto it so its `authority`
+    // is `hash(parent)` — a genuine *subset* of the authority the delegator was
+    // granted, redeemable all the way back to the root. A delegator with no
+    // inbound chain (only the user's root SA, signed in the browser) would mint a
+    // fresh ROOT_AUTHORITY grant — but in practice that edge is the pre-signed
+    // one handled above, so server-signed edges here are always chained.
+    const parentChain = this.chainByDelegate.get(params.fromAddress.toLowerCase());
+    const parentDelegation = parentChain?.[0];
+
     const delegation = createDelegation({
       environment: this.environment,
       from: params.fromAddress as ViemAddress,
       to: params.toAddress as ViemAddress,
+      ...(parentDelegation ? { parentDelegation } : {}),
       scope: {
         type: "erc20TransferAmount",
         tokenAddress: this.config.tokenAddress as ViemAddress,
@@ -224,7 +243,12 @@ export class RealDelegationAdapter
     // stable, so `revoke` can find this exact signed struct to disable.
     const delegationRef = keccak256(signature);
     this.signed.set(delegationRef, signedDelegation);
-    this.byDelegate.set(params.toAddress.toLowerCase(), signedDelegation);
+    // The delegate's chain is this new grant prepended to the delegator's chain
+    // (leaf → root). Redemption presents this whole path to the DelegationManager.
+    this.chainByDelegate.set(
+      params.toAddress.toLowerCase(),
+      parentChain ? [signedDelegation, ...parentChain] : [signedDelegation],
+    );
 
     return {
       delegationRef,
@@ -286,33 +310,37 @@ export class RealDelegationAdapter
   /**
    * Build the ERC-7710 redemption for a buyer agent's x402 spend (Option A —
    * {@link RedemptionProvider}, consumed by the real PaymentPort). We look up the
-   * agent's inbound signed delegation and ABI-encode it as the `permissionContext`
-   * the facilitator redeems; the `delegator` is the account whose USDC moves.
+   * agent's full authority chain (leaf → root) and ABI-encode it as the
+   * `permissionContext` the facilitator redeems; the `delegator` is the ROOT of
+   * that chain — the account whose USDC actually moves.
    *
-   * Flagged: each edge is currently signed as an independent ROOT_AUTHORITY-rooted
-   * grant, so the context is the single inbound delegation. A *live* settlement of
-   * a multi-hop spend additionally needs true parent-chaining (a DelegationPort
-   * follow-up) and the root Smart Account funded with USDC (myTasks.md). The
-   * encoding itself is real toolkit output.
+   * Because the chain is parent-linked (each `authority = hash(parent)`), the
+   * DelegationManager can validate the whole path back to the root grant and pull
+   * the spend from the root Smart Account, bounded by every cap along the way. A
+   * *live* settlement still needs the root Smart Account funded with Base Sepolia
+   * USDC (myTasks.md); the encoding itself is real toolkit output.
    */
   async buildRedemption(ctx: RedemptionContext): Promise<DelegationRedemption> {
-    const signed = this.byDelegate.get(ctx.buyerAddress.toLowerCase());
-    if (!signed) {
+    const chain = this.chainByDelegate.get(ctx.buyerAddress.toLowerCase());
+    if (!chain || chain.length === 0) {
       throw new Error(
         `[delegation] no delegation held for buyer ${ctx.buyerAddress}; ` +
           `cannot redeem an x402 payment (agent was never delegated to)`,
       );
     }
-    const [permissionContext] = encodePermissionContexts([[signed]]);
+    const [permissionContext] = encodePermissionContexts([chain]);
     if (!permissionContext) {
       throw new Error(
         `[delegation] failed to encode permission context for ${ctx.buyerAddress}`,
       );
     }
+    // The last link is the ROOT_AUTHORITY grant; its delegator is the root Smart
+    // Account whose funds the redemption draws on.
+    const root = chain[chain.length - 1]!;
     return {
       delegationManager: this.environment.DelegationManager as Hex,
       permissionContext,
-      delegator: signed.delegator as Hex,
+      delegator: root.delegator as Hex,
     };
   }
 }

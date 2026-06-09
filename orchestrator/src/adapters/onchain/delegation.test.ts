@@ -11,7 +11,12 @@ import { baseSepolia } from "viem/chains";
 import {
   createDelegation,
   getDeleGatorEnvironment,
+  ROOT_AUTHORITY,
 } from "@metamask/delegation-toolkit";
+import {
+  decodePermissionContexts,
+  getDelegationHashOffchain,
+} from "@metamask/delegation-toolkit/utils";
 import { AgentKeystore } from "./keystore.js";
 import { RealDelegationAdapter, isRootDelegationSink } from "./delegation.js";
 import { OneShotRelayClient } from "./oneshot.js";
@@ -208,6 +213,71 @@ describe("RealDelegationAdapter — buildRedemption (x402 PaymentPort source)", 
     });
     expect(redemption.delegator.toLowerCase()).toBe(wire.delegator.toLowerCase());
     expect(isHex(redemption.permissionContext)).toBe(true);
+  });
+
+  it("parent-chains a 3-level tree so a leaf's redemption traces back to the root", async () => {
+    const keystore = new AgentKeystore(client, "deleg-seed");
+    const manager = await keystore.create();
+    const specialist = await keystore.create();
+    const sub = await keystore.create();
+    const { relay } = fakeRelay(() => json({}));
+    const adapter = new RealDelegationAdapter(keystore, relay, config);
+
+    // root → manager (browser-signed, ROOT_AUTHORITY), then two server-signed,
+    // narrowing edges: manager → specialist → sub.
+    const { wire, rootAddress } = await signedRootWire({
+      managerAddress: manager.address,
+      maxAmount: 50_000_000n,
+    });
+    adapter.ingestSignedRootDelegation(wire);
+    await adapter.delegate({
+      missionId: "m1",
+      fromAddress: manager.address,
+      toAddress: specialist.address,
+      budgetCap: "20000000",
+      caveats: [],
+    });
+    await adapter.redelegate({
+      missionId: "m1",
+      fromAddress: specialist.address,
+      toAddress: sub.address,
+      budgetCap: "5000000",
+      caveats: [],
+    });
+
+    const redemption = await adapter.buildRedemption({
+      buyerAddress: sub.address,
+      amount: 1_000_000n,
+      asset: USDC,
+      payTo: "0x1111111111111111111111111111111111111111",
+    });
+
+    // The leaf's permission context is the FULL chain, ordered leaf → root.
+    const [decoded] = decodePermissionContexts([redemption.permissionContext]);
+    const chain = decoded ?? [];
+    expect(chain).toHaveLength(3);
+
+    const [leaf, mid, rootLink] = chain as [
+      (typeof chain)[number],
+      (typeof chain)[number],
+      (typeof chain)[number],
+    ];
+    // Edge identities, leaf → root.
+    expect(leaf.delegate.toLowerCase()).toBe(sub.address.toLowerCase());
+    expect(leaf.delegator.toLowerCase()).toBe(specialist.address.toLowerCase());
+    expect(mid.delegate.toLowerCase()).toBe(specialist.address.toLowerCase());
+    expect(mid.delegator.toLowerCase()).toBe(manager.address.toLowerCase());
+    expect(rootLink.delegate.toLowerCase()).toBe(manager.address.toLowerCase());
+    expect(rootLink.delegator.toLowerCase()).toBe(rootAddress.toLowerCase());
+
+    // Only the root link is a ROOT_AUTHORITY grant; the others chain to their
+    // parent (authority = hash(parent)) — the true-redelegation invariant.
+    expect(rootLink.authority).toBe(ROOT_AUTHORITY);
+    expect(mid.authority).toBe(getDelegationHashOffchain(rootLink));
+    expect(leaf.authority).toBe(getDelegationHashOffchain(mid));
+
+    // Funds move from the ROOT of the chain, not the immediate parent.
+    expect(redemption.delegator.toLowerCase()).toBe(rootAddress.toLowerCase());
   });
 });
 

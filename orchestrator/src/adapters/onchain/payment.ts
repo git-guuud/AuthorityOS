@@ -21,12 +21,11 @@
  *
  *   redemption (the `permissionContext`) — sourced from an injected
  *     {@link RedemptionProvider}. The real DelegationPort implements it (it holds
- *     the agents' signed ERC-7710 delegations and encodes the permission context
- *     via the toolkit). This is the on-chain-coupled half: a *live* settlement
- *     additionally needs (a) true parent-chained delegations (a flagged
- *     DelegationPort follow-up) and (b) Base Sepolia USDC funded in the root
- *     Smart Account (myTasks.md). The transport here is complete and real; what
- *     it cannot prove offline is the facilitator actually moving funds.
+ *     the agents' parent-chained ERC-7710 delegations and encodes the full
+ *     leaf→root permission context via the toolkit). This is the on-chain-coupled
+ *     half: a *live* settlement additionally needs Base Sepolia USDC funded in the
+ *     root Smart Account (myTasks.md). The transport here is complete and real;
+ *     what it cannot prove offline is the facilitator actually moving funds.
  */
 
 import type { Hex } from "viem";
