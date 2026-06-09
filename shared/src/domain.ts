@@ -120,6 +120,32 @@ export interface Delegation {
   updatedAt: ISODateTime;
 }
 
+/**
+ * A fully-signed ERC-7710 delegation, serialized for transport over HTTP
+ * (browser → orchestrator). This is the on-the-wire form of the MetaMask
+ * Delegation Toolkit's `Delegation` struct plus its ERC-1271 signature.
+ *
+ * Used by Option A: the ROOT → Manager edge's delegator is the user's MetaMask
+ * Smart Account, signable only in the browser. The web app builds + signs this
+ * delegation and POSTs it to the orchestrator, which ingests it so that edge is
+ * a REAL on-chain-grade grant (not a server-side mock). Every field is a string
+ * so `salt` (a uint256) survives JSON without precision loss.
+ */
+export interface SignedDelegationWire {
+  /** Delegate (child) — the Manager agent's Smart Account address. */
+  delegate: Address;
+  /** Delegator (parent) — the user's root MetaMask Smart Account. */
+  delegator: Address;
+  /** ERC-7710 authority root (ROOT_AUTHORITY for a top-level grant). */
+  authority: string;
+  /** Scope/budget caveats as the toolkit encodes them (hex terms/args). */
+  caveats: Array<{ enforcer: Address; terms: string; args: string }>;
+  /** The toolkit's uint256 salt, hex-encoded (e.g. "0x" for zero). */
+  salt: string;
+  /** The ERC-1271 signature over the EIP-712 delegation. */
+  signature: string;
+}
+
 // ─── Capability (acquired via x402) ──────────────────────────────────────────
 
 export type CapabilityStatus = "purchasing" | "acquired" | "failed";

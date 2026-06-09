@@ -3,14 +3,19 @@ import {
   createPublicClient,
   http,
   isHex,
+  keccak256,
   type Hex,
   type PublicClient,
 } from "viem";
 import { baseSepolia } from "viem/chains";
+import {
+  createDelegation,
+  getDeleGatorEnvironment,
+} from "@metamask/delegation-toolkit";
 import { AgentKeystore } from "./keystore.js";
-import { RealDelegationAdapter } from "./delegation.js";
+import { RealDelegationAdapter, isRootDelegationSink } from "./delegation.js";
 import { OneShotRelayClient } from "./oneshot.js";
-import type { Delegation } from "@authorityos/shared";
+import type { Delegation, SignedDelegationWire } from "@authorityos/shared";
 
 // Counterfactual SA derivation + EIP-712 signing are LOCAL (CREATE2 + the Hybrid
 // owner signature), so these need no live RPC — the client just carries the
@@ -193,6 +198,104 @@ describe("RealDelegationAdapter — revoke (1Shot relay)", () => {
     expect(tx.kind).toBe("revocation");
     // No relay call made.
     expect(calls.length).toBe(0);
+  });
+});
+
+/**
+ * Build a genuine browser-signed root → manager delegation wire. We mint the
+ * "root" Smart Account in a SEPARATE keystore (so the adapter under test does NOT
+ * control it — exactly like the user's browser SA) and sign with it.
+ */
+async function signedRootWire(opts: {
+  rootSeed?: string;
+  managerAddress: Hex;
+  maxAmount?: bigint;
+}): Promise<{ wire: SignedDelegationWire; rootAddress: Hex }> {
+  const signerKeystore = new AgentKeystore(client, opts.rootSeed ?? "browser-root");
+  const rootSA = await signerKeystore.create();
+  const environment = getDeleGatorEnvironment(baseSepolia.id);
+  const delegation = createDelegation({
+    environment,
+    from: rootSA.address,
+    to: opts.managerAddress,
+    scope: {
+      type: "erc20TransferAmount",
+      tokenAddress: USDC,
+      maxAmount: opts.maxAmount ?? 50_000_000n,
+    },
+  });
+  const signature = await rootSA.signDelegation({ delegation });
+  const wire: SignedDelegationWire = {
+    delegate: delegation.delegate,
+    delegator: delegation.delegator,
+    authority: delegation.authority,
+    caveats: delegation.caveats.map((c) => ({
+      enforcer: c.enforcer,
+      terms: c.terms,
+      args: c.args,
+    })),
+    salt: delegation.salt.toString(),
+    signature,
+  };
+  return { wire, rootAddress: rootSA.address };
+}
+
+describe("RealDelegationAdapter — Option A (browser-signed root delegation)", () => {
+  it("delegate() on an ingested edge returns the REAL pre-signed grant (not mocked)", async () => {
+    const keystore = new AgentKeystore(client, "deleg-seed");
+    const manager = await keystore.create();
+    const { wire, rootAddress } = await signedRootWire({
+      managerAddress: manager.address,
+    });
+    const { relay } = fakeRelay(() => json({}));
+    const adapter = new RealDelegationAdapter(keystore, relay, config);
+
+    const { delegationRef } = adapter.ingestSignedRootDelegation(wire);
+    expect(delegationRef).toBe(keccak256(wire.signature as Hex));
+
+    // The engine still calls delegate() for the root → Manager edge; with the
+    // ingested signature it resolves to the REAL grant instead of the mock.
+    const receipt = await adapter.delegate({
+      missionId: "m1",
+      fromAddress: rootAddress, // the browser root the keystore does NOT control
+      toAddress: manager.address,
+      budgetCap: "50000000",
+      caveats: [],
+    });
+
+    expect(receipt.delegationRef).toBe(delegationRef);
+    expect(receipt.tx).toMatchObject({ kind: "delegation", hash: null, mocked: false });
+  });
+
+  it("revoke() relays disableDelegation for an ingested root delegation", async () => {
+    const keystore = new AgentKeystore(client, "deleg-seed");
+    const manager = await keystore.create();
+    const { wire } = await signedRootWire({ managerAddress: manager.address });
+    const { relay, calls } = fakeRelay(tokenThenExecute("exec-root"));
+    const adapter = new RealDelegationAdapter(keystore, relay, config);
+
+    const { delegationRef } = adapter.ingestSignedRootDelegation(wire);
+    const tx = await adapter.revoke({
+      missionId: "m1",
+      delegation: domainDelegation(delegationRef),
+    });
+
+    expect(tx).toMatchObject({ kind: "revocation", relayerRef: "exec-root", mocked: false });
+    const exec = calls.find((c) => c.url.includes("/transactions/"))!;
+    const sentBody = JSON.parse(exec.init.body as string);
+    expect(sentBody.params._delegation).toMatchObject({
+      delegator: wire.delegator,
+      delegate: wire.delegate,
+    });
+  });
+
+  it("isRootDelegationSink: the real adapter is a sink, a mock object is not", async () => {
+    const keystore = new AgentKeystore(client, "deleg-seed");
+    const { relay } = fakeRelay(() => json({}));
+    const adapter = new RealDelegationAdapter(keystore, relay, config);
+    expect(isRootDelegationSink(adapter)).toBe(true);
+    expect(isRootDelegationSink({ delegate: () => {} })).toBe(false);
+    expect(isRootDelegationSink(null)).toBe(false);
   });
 });
 

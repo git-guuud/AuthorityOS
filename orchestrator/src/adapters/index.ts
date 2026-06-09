@@ -39,6 +39,10 @@ import {
   RealIdentityAdapter,
 } from "./onchain/index.js";
 
+// Re-export so the HTTP layer can feature-detect a real (Option A) DelegationPort.
+export { isRootDelegationSink } from "./onchain/index.js";
+export type { RootDelegationSink } from "./onchain/index.js";
+
 export function createPorts(): Ports {
   const ports = createMockPorts();
 

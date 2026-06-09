@@ -32,12 +32,20 @@ import type {
 } from "@authorityos/shared";
 import type { MissionState, Store } from "../store.js";
 import type {
+  AgentIdentity,
   Clock,
   EventSink,
   IdGenerator,
   Ports,
   TxReceipt,
 } from "../ports/index.js";
+
+/** Optional pre-supplied inputs for a run (Option A: the browser pre-mints the
+ * Manager identity so it can sign the root → Manager delegation before the run). */
+export interface RunMissionOptions {
+  /** Reuse this Manager identity instead of minting a fresh one mid-run. */
+  managerIdentity?: AgentIdentity;
+}
 
 export interface EngineDeps {
   store: Store;
@@ -80,11 +88,11 @@ export class OrchestrationEngine {
   constructor(private readonly deps: EngineDeps) {}
 
   /** Run a mission to completion. Catches and records failures as `failed`. */
-  async runMission(mission: Mission): Promise<void> {
+  async runMission(mission: Mission, opts: RunMissionOptions = {}): Promise<void> {
     const state = this.deps.store.get(mission.id);
     if (!state) return;
     try {
-      await this.execute(state);
+      await this.execute(state, opts);
     } catch (err) {
       console.error("[engine] mission failed:", err);
       this.setMissionStatus(state, "failed");
@@ -93,7 +101,10 @@ export class OrchestrationEngine {
 
   // ─── Lifecycle ─────────────────────────────────────────────────────────────
 
-  private async execute(state: MissionState): Promise<void> {
+  private async execute(
+    state: MissionState,
+    opts: RunMissionOptions,
+  ): Promise<void> {
     const { ports, clock } = this.deps;
     const mission = state.mission;
 
@@ -127,6 +138,10 @@ export class OrchestrationEngine {
           value: plan.managerBudget,
         },
       ],
+      // Option A: the browser pre-minted the Manager SA so it could be the
+      // delegate of the root → Manager delegation it signed. Reuse that exact
+      // identity (don't mint a second one) so the signed delegation matches.
+      identity: opts.managerIdentity,
     });
 
     await clock.sleep(400);
@@ -266,11 +281,13 @@ export class OrchestrationEngine {
       caveats: Caveat[];
       /** Use ERC-7710 redelegation (child of an agent) vs. a fresh delegation. */
       redelegate?: boolean;
+      /** Reuse this identity (Option A pre-mint) instead of minting a new one. */
+      identity?: AgentIdentity;
     },
   ): Promise<Agent> {
     const { ports } = this.deps;
 
-    const identity = await ports.identity.createAgentIdentity();
+    const identity = opts.identity ?? (await ports.identity.createAgentIdentity());
     const agent = this.addAgent(state, {
       kind: opts.kind,
       role: opts.role,

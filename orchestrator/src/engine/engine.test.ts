@@ -320,4 +320,26 @@ describe("OrchestrationEngine (mock ports)", () => {
 
     expect(store.get(mission.id)!.mission.status).toBe("failed");
   });
+
+  it("reuses a pre-minted Manager identity instead of minting one (Option A)", async () => {
+    const { store, engine } = setup();
+    const mission = newMission();
+    store.create(mission);
+
+    const PRE_MINTED = "0xMANAGERaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    await engine.runMission(mission, {
+      managerIdentity: { address: PRE_MINTED },
+    });
+
+    const snap = store.snapshot(mission.id)!;
+    const manager = snap.agents.find((a) => a.role === "Manager Agent")!;
+    // The Manager acts as the browser-supplied identity (the delegate the root
+    // delegation was signed to) — not a freshly minted one.
+    expect(manager.address).toBe(PRE_MINTED);
+    // Specialists still mint their own identities (distinct from the manager's).
+    const specialists = snap.agents.filter((a) => a.kind === "specialist");
+    for (const s of specialists) {
+      expect(s.address).not.toBe(PRE_MINTED);
+    }
+  });
 });

@@ -39,7 +39,7 @@ import {
   type DeleGatorEnvironment,
   type Delegation as ToolkitDelegation,
 } from "@metamask/delegation-toolkit";
-import type { Address } from "@authorityos/shared";
+import type { Address, SignedDelegationWire } from "@authorityos/shared";
 import type {
   DelegateParams,
   DelegationPort,
@@ -53,6 +53,31 @@ import type { OneShotRelayClient } from "./oneshot.js";
 /** A signed ERC-7710 delegation (the toolkit struct + its ERC-1271 signature). */
 type SignedDelegation = ToolkitDelegation & { signature: Hex };
 
+/**
+ * Capability mixed into the real DelegationPort: ingest a browser-signed root
+ * delegation (Option A). The orchestrator's HTTP layer feature-detects this so
+ * the mock adapter (which doesn't implement it) is simply skipped.
+ */
+export interface RootDelegationSink {
+  ingestSignedRootDelegation(wire: SignedDelegationWire): { delegationRef: string };
+}
+
+/** Does this DelegationPort accept a browser-signed root delegation (Option A)? */
+export function isRootDelegationSink(
+  port: unknown,
+): port is RootDelegationSink {
+  return (
+    typeof port === "object" &&
+    port !== null &&
+    typeof (port as RootDelegationSink).ingestSignedRootDelegation === "function"
+  );
+}
+
+/** Directed-edge key (delegator → delegate), case-insensitive. */
+function edgeKey(from: Address, to: Address): string {
+  return `${from.toLowerCase()}->${to.toLowerCase()}`;
+}
+
 export interface RealDelegationConfig {
   /** EVM chain id (Base Sepolia 84532) — selects the DeleGator environment. */
   chainId: number;
@@ -62,10 +87,17 @@ export interface RealDelegationConfig {
   delegationMethodId: string;
 }
 
-export class RealDelegationAdapter implements DelegationPort {
+export class RealDelegationAdapter implements DelegationPort, RootDelegationSink {
   private readonly environment: DeleGatorEnvironment;
   /** delegationRef → the signed delegation, so `revoke` can rebuild the struct. */
   private readonly signed = new Map<string, SignedDelegation>();
+  /**
+   * Browser-signed edges (Option A): "delegator→delegate" → signed delegation.
+   * The root → Manager delegator is the user's browser Smart Account, which the
+   * keystore can't sign as; instead the UI pre-signs it and posts it here, and
+   * `sign()` returns it as a REAL grant for that edge.
+   */
+  private readonly preSignedEdges = new Map<string, SignedDelegation>();
 
   constructor(
     private readonly keystore: AgentKeystore,
@@ -86,6 +118,38 @@ export class RealDelegationAdapter implements DelegationPort {
   }
 
   /**
+   * Ingest a browser-signed root → Manager delegation (Option A). The UI signs
+   * it as the user's Smart Account (the only place that key lives) and posts it;
+   * we reconstruct the toolkit struct, retain it (so `revoke` can rebuild it and
+   * so `sign()` returns it as real for that edge), and return its ref.
+   */
+  ingestSignedRootDelegation(wire: SignedDelegationWire): { delegationRef: string } {
+    const signedDelegation: SignedDelegation = {
+      delegate: wire.delegate as ViemAddress,
+      delegator: wire.delegator as ViemAddress,
+      authority: wire.authority as Hex,
+      caveats: wire.caveats.map((c) => ({
+        enforcer: c.enforcer as ViemAddress,
+        terms: c.terms as Hex,
+        args: c.args as Hex,
+      })),
+      salt: wire.salt as Hex,
+      signature: wire.signature as Hex,
+    };
+    const delegationRef = keccak256(signedDelegation.signature);
+    this.signed.set(delegationRef, signedDelegation);
+    this.preSignedEdges.set(
+      edgeKey(wire.delegator, wire.delegate),
+      signedDelegation,
+    );
+    console.log(
+      `[delegation] ingested browser-signed root delegation ` +
+        `${wire.delegator} → ${wire.delegate} (ref ${delegationRef.slice(0, 12)}…)`,
+    );
+    return { delegationRef };
+  }
+
+  /**
    * Sign an ERC-7710 delegation as the delegator's Smart Account. If we don't
    * control the delegator (the user's root SA), fall back to a clearly-mocked
    * receipt — that edge is signed in the browser (Option A), not here.
@@ -94,6 +158,28 @@ export class RealDelegationAdapter implements DelegationPort {
     params: DelegateParams,
     kind: "delegation" | "redelegation",
   ): Promise<DelegationReceipt> {
+    // Option A: the root → Manager edge was signed in the browser (the user's
+    // Smart Account) and ingested. Use that real signed delegation rather than
+    // signing server-side (we don't hold the root key) or falling back to a mock.
+    const preSigned = this.preSignedEdges.get(
+      edgeKey(params.fromAddress, params.toAddress),
+    );
+    if (preSigned) {
+      return {
+        delegationRef: keccak256(preSigned.signature),
+        // A REAL ERC-7710 delegation (browser ERC-1271 signature); off-chain
+        // creation, so no relayed tx / hash. Not a stub → `mocked: false`.
+        tx: {
+          kind,
+          status: "confirmed",
+          hash: null,
+          relayerRef: null,
+          explorerUrl: null,
+          mocked: false,
+        },
+      };
+    }
+
     const delegator = this.keystore.get(params.fromAddress);
     if (!delegator) {
       console.warn(

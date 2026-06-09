@@ -12,24 +12,41 @@ import { eventBus } from "./eventBus.js";
 const _envDir = dirname(fileURLToPath(import.meta.url));
 config({ path: resolve(_envDir, "../.env") });
 config({ path: resolve(_envDir, "../../.env") });
+import type { AgentIdentity } from "./ports/index.js";
 import { store } from "./store.js";
-import { createPorts } from "./adapters/index.js";
+import { createPorts, isRootDelegationSink } from "./adapters/index.js";
 import { OrchestrationEngine, SequentialIds, SystemClock } from "./engine/index.js";
 import { oneShotWebhookHandler } from "./webhooks/oneshot.js";
 
 const PORT = Number(process.env.ORCHESTRATOR_PORT ?? 4000);
+const CHAIN_ID = Number(process.env.CHAIN_ID ?? 84532);
+const PAYMENT_TOKEN_ADDRESS = process.env.PAYMENT_TOKEN_ADDRESS ?? "";
 
-// The orchestration engine, wired via createPorts(): the ReasoningPort is REAL
-// (Venice, when VENICE_API_KEY / REASONING_PROVIDER=venice is set); the on-chain
-// ports remain MOCKED until Days 3 & 5. Selection is env-driven, so it never
-// touches this file. See adapters/.
+// Ports wired via createPorts(): the ReasoningPort is REAL (Venice, when
+// VENICE_API_KEY / REASONING_PROVIDER=venice is set); the on-chain ports are
+// env-selected (mock vs real ERC-7710 / 1Shot). Built once and shared between
+// the engine and the HTTP layer (which needs the IdentityPort to pre-mint the
+// Manager and the DelegationPort to ingest the browser-signed root delegation).
+const ports = createPorts();
 const engine = new OrchestrationEngine({
   store,
   events: eventBus,
-  ports: createPorts(),
+  ports,
   clock: new SystemClock(),
   ids: new SequentialIds(),
 });
+
+// Option A: when the DelegationPort is real, the ROOT → Manager edge must be
+// signed by the user's MetaMask Smart Account in the browser. So mission launch
+// is two-phase: POST /missions pre-mints the Manager + returns the delegation to
+// sign; the engine run is deferred until POST /missions/:id/root-delegation
+// delivers the signature. Missions awaiting that signature park here.
+const rootDelegationRequired = isRootDelegationSink(ports.delegation);
+interface PendingRun {
+  mission: Mission;
+  managerIdentity: AgentIdentity;
+}
+const pendingRuns = new Map<string, PendingRun>();
 
 // Retain every emitted event in its mission's ordered log so the timeline view
 // can replay the full authority history (and a reloaded client can rebuild it).
@@ -85,11 +102,16 @@ app.get("/missions/:id/events", (req, res) => {
 });
 
 /**
- * Create a mission and hand it to the orchestration engine. The engine drives
- * the full authority lifecycle through its ports — today those are MOCK adapters
- * (no chain/Venice/x402/1Shot yet); real adapters replace them on Days 3–5.
+ * Phase 1 of mission launch. Create the mission and pre-mint the Manager agent's
+ * identity (so the browser can sign the ROOT → Manager delegation to it).
+ *
+ *   - MOCK delegation: nothing to sign in the browser — fire the engine now
+ *     (`rootDelegation.required: false`), preserving the one-call flow.
+ *   - REAL delegation (Option A): defer the engine until the signed root
+ *     delegation arrives (`required: true`); return the terms the browser needs
+ *     to reconstruct + sign the exact delegation (chain, USDC, cap, Manager).
  */
-app.post("/missions", (req, res) => {
+app.post("/missions", async (req, res) => {
   const { goal, budget, rootAccount } = req.body ?? {};
   if (!goal || !budget || !rootAccount) {
     return res
@@ -113,9 +135,73 @@ app.post("/missions", (req, res) => {
     at: ts,
     payload: mission,
   });
-  // Fire-and-forget the lifecycle; progress streams over SSE (/events).
-  void engine.runMission(mission);
-  res.status(201).json(mission);
+
+  // Pre-mint the Manager identity; the engine reuses it (Option A) rather than
+  // minting a second one, so the browser-signed delegation's delegate matches.
+  const managerIdentity = await ports.identity.createAgentIdentity();
+
+  const rootDelegation = {
+    required: rootDelegationRequired,
+    chainId: CHAIN_ID,
+    tokenAddress: PAYMENT_TOKEN_ADDRESS,
+    // The root grants the Manager the full mission budget (it sub-allocates below).
+    budgetCap: mission.budget,
+    managerAddress: managerIdentity.address,
+  };
+
+  if (rootDelegationRequired) {
+    // Park the run until the signed root delegation arrives (phase 2).
+    pendingRuns.set(mission.id, { mission, managerIdentity });
+  } else {
+    // Mock path: fire-and-forget the lifecycle now; progress streams over SSE.
+    void engine.runMission(mission, { managerIdentity });
+  }
+
+  res.status(201).json({ mission, rootDelegation });
+});
+
+/**
+ * Phase 2 of mission launch (Option A). Accept the browser-signed ROOT → Manager
+ * ERC-7710 delegation, ingest it into the real DelegationPort (so that edge is a
+ * REAL grant, and `revoke` can later disable it), then start the engine reusing
+ * the pre-minted Manager identity.
+ */
+app.post("/missions/:id/root-delegation", (req, res) => {
+  const pending = pendingRuns.get(req.params.id);
+  if (!pending) {
+    return res
+      .status(404)
+      .json({ error: "no mission awaiting a root delegation for this id" });
+  }
+  if (!isRootDelegationSink(ports.delegation)) {
+    return res
+      .status(409)
+      .json({ error: "delegation provider does not accept signed delegations" });
+  }
+
+  const wire = req.body;
+  if (!wire?.signature || !wire?.delegate || !wire?.delegator) {
+    return res
+      .status(400)
+      .json({ error: "a signed delegation (delegate, delegator, signature) is required" });
+  }
+  // The signature must grant authority to the Manager we minted, from the root.
+  const { mission, managerIdentity } = pending;
+  if (wire.delegate.toLowerCase() !== managerIdentity.address.toLowerCase()) {
+    return res.status(400).json({ error: "delegate does not match the minted Manager" });
+  }
+  if (wire.delegator.toLowerCase() !== mission.rootAccount.toLowerCase()) {
+    return res.status(400).json({ error: "delegator does not match the mission root account" });
+  }
+
+  const { delegationRef } = ports.delegation.ingestSignedRootDelegation(wire);
+  pendingRuns.delete(mission.id);
+
+  // Now run the lifecycle, reusing the pre-minted Manager identity; progress
+  // streams over SSE (/events).
+  void engine.runMission(mission, { managerIdentity });
+
+  res.status(202).json({ ok: true, delegationRef });
 });
 
 /**

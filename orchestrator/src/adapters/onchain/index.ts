@@ -7,6 +7,6 @@
 
 export { AgentKeystore } from "./keystore.js";
 export { RealIdentityAdapter } from "./identity.js";
-export { RealDelegationAdapter } from "./delegation.js";
-export type { RealDelegationConfig } from "./delegation.js";
+export { RealDelegationAdapter, isRootDelegationSink } from "./delegation.js";
+export type { RealDelegationConfig, RootDelegationSink } from "./delegation.js";
 export { OneShotRelayClient } from "./oneshot.js";
