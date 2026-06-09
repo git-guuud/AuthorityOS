@@ -12,6 +12,7 @@
     "spike:venice": "tsx spikes/venice.ts",
     "spike:claude": "tsx spikes/claude.ts",
     "spike:delegation": "tsx spikes/delegation.ts",
+    "spike:redelegation": "tsx spikes/redelegation.ts",
     "spike:oneshot": "tsx spikes/oneshot.ts",
     "spike:x402": "tsx spikes/x402.ts",
     "spikes": "tsx spikes/all.ts",
