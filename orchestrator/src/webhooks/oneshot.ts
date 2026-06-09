@@ -7,6 +7,20 @@
  * submit time (via `relayerRef`), and emits a `transaction.updated` event so the
  * live authority graph reflects real on-chain confirmation instead of polling.
  *
+ * ── Idempotency / ordering (at-least-once delivery) ────────────────────────
+ * Webhook delivery is **at-least-once and unordered**: 1Shot retries until it
+ * gets a 200, so the same status update can land twice, and a stale update
+ * (e.g. a late "submitted") can arrive *after* a newer one. Reprocessing would
+ * re-emit `transaction.updated` and re-fold it into the graph/timeline. We make
+ * {@link applyEvent} idempotent off the recorded tx's own state — no separate
+ * dedup ledger needed:
+ *   - a tx already in a TERMINAL state (confirmed/failed) is final: ignore any
+ *     later update (a redelivery, or a stale non-terminal one). First terminal
+ *     wins.
+ *   - otherwise ignore an update that wouldn't change the recorded status+hash
+ *     (a duplicate of the current in-flight state).
+ * Only a genuine state transition emits, so duplicates never double-process.
+ *
  * ── Signature scheme (per 1Shot docs) ──────────────────────────────────────
  * Webhooks are **Ed25519-signed**, NOT HMAC. The signature is a base64 string
  * carried *inside* the JSON body under `signature`; you verify it against the
@@ -121,19 +135,37 @@ export interface OneShotWebhookDeps {
   publicKeyB64?: string;
 }
 
+/** Terminal tx states — once reached, no later webhook may change them. */
+const TERMINAL_TX_STATUS: ReadonlySet<TxStatus> = new Set<TxStatus>([
+  "confirmed",
+  "failed",
+]);
+
+/** Outcome of processing one webhook — for logging/testing, not the HTTP code. */
+type ApplyOutcome = "applied" | "duplicate" | "unmatched";
+
 /**
- * Correlate a verified event to a recorded transaction and emit the update.
- * No-op (by design) until a real relay sets `relayerRef` — with the mock
- * adapters every tx has `relayerRef: null`, so nothing matches yet.
+ * Correlate a verified event to a recorded transaction and emit the update,
+ * idempotently. No match → `unmatched` (no-op by design until a real relay sets
+ * `relayerRef`; mock txs have none). A redelivered or stale update that wouldn't
+ * advance the tx → `duplicate` (no emit). Only a genuine transition → `applied`.
  */
-function applyEvent(event: OneShotWebhookEvent, deps: OneShotWebhookDeps): void {
+function applyEvent(event: OneShotWebhookEvent, deps: OneShotWebhookDeps): ApplyOutcome {
   const ref = event.data.transactionExecutionId ?? event.data.transactionId;
-  if (!ref) return;
+  if (!ref) return "unmatched";
   const found = deps.store.findTransactionByRelayerRef(ref);
-  if (!found) return;
+  if (!found) return "unmatched";
 
   const status = mapEventNameToTxStatus(event.eventName);
   const hash = (event.data.transactionReceipt?.transactionHash as TxHash | undefined) ?? found.tx.hash;
+
+  // Idempotency / ordering guard (at-least-once, unordered delivery):
+  //   - a terminal tx is final — drop any later update (redelivery or a stale
+  //     non-terminal one arriving after confirmation);
+  //   - otherwise drop an update that wouldn't change the recorded status+hash.
+  if (TERMINAL_TX_STATUS.has(found.tx.status)) return "duplicate";
+  if (status === found.tx.status && hash === found.tx.hash) return "duplicate";
+
   const explorerUrl = hash ? explorerTxUrl(hash, event.data.chain) : found.tx.explorerUrl;
 
   const updated = deps.store.updateTransaction(found.missionId, found.tx.id, {
@@ -143,7 +175,7 @@ function applyEvent(event: OneShotWebhookEvent, deps: OneShotWebhookDeps): void 
     // A confirmation from the relayer is, by definition, no longer mocked.
     mocked: false,
   });
-  if (!updated) return;
+  if (!updated) return "unmatched";
 
   deps.events.publish({
     type: "transaction.updated",
@@ -151,6 +183,7 @@ function applyEvent(event: OneShotWebhookEvent, deps: OneShotWebhookDeps): void 
     at: new Date().toISOString(),
     payload: updated,
   });
+  return "applied";
 }
 
 /** Express handler factory for `POST /webhooks/1shot`. */

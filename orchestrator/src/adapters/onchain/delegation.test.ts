@@ -42,6 +42,7 @@ function fakeRelay(handler: (url: string, init: RequestInit) => Response) {
     apiSecret: "s",
     baseUrl: "https://api.1shotapi.test/v0",
     fetchImpl,
+    sleep: async () => {}, // instant backoff under test
   });
   return { relay, calls };
 }
@@ -386,6 +387,7 @@ describe("OneShotRelayClient", () => {
       apiSecret: "s",
       baseUrl: "https://api.1shotapi.test/v0",
       fetchImpl,
+      sleep: async () => {},
     });
 
     await relay.executeMethod("m", { a: 1n });
@@ -396,7 +398,7 @@ describe("OneShotRelayClient", () => {
     // (verified indirectly: no JSON.stringify throw on the bigint above)
   });
 
-  it("throws a clear error on a non-2xx execute", async () => {
+  it("throws a clear error on a non-2xx execute (after exhausting retries on 5xx)", async () => {
     const fetchImpl = (async (url: string | URL) =>
       url.toString().endsWith("/token")
         ? json({ access_token: "jwt", expires_in: 3600 })
@@ -406,7 +408,91 @@ describe("OneShotRelayClient", () => {
       apiSecret: "s",
       baseUrl: "https://api.1shotapi.test/v0",
       fetchImpl,
+      sleep: async () => {},
     });
     await expect(relay.executeMethod("m", {})).rejects.toThrow(/HTTP 500/);
+  });
+
+  /** Count execute POSTs; token always succeeds. */
+  function countingFetch(executeHandler: (n: number) => Response) {
+    let executeCalls = 0;
+    const fetchImpl = (async (url: string | URL) => {
+      if (url.toString().endsWith("/token")) {
+        return json({ access_token: "jwt", expires_in: 3600 });
+      }
+      return executeHandler(++executeCalls);
+    }) as unknown as typeof fetch;
+    return { fetchImpl, executeCalls: () => executeCalls };
+  }
+
+  function relayWith(fetchImpl: typeof fetch, maxAttempts = 3) {
+    return new OneShotRelayClient({
+      apiKey: "k",
+      apiSecret: "s",
+      baseUrl: "https://api.1shotapi.test/v0",
+      fetchImpl,
+      sleep: async () => {},
+      maxAttempts,
+    });
+  }
+
+  it("retries a transient 5xx and succeeds on a later attempt", async () => {
+    const { fetchImpl, executeCalls } = countingFetch((n) =>
+      n < 3 ? new Response("busy", { status: 503 }) : json({ id: "exec-ok" }),
+    );
+    const exec = await relayWith(fetchImpl).executeMethod("m", {});
+    expect(exec.executionId).toBe("exec-ok");
+    expect(executeCalls()).toBe(3); // two 503s, then success
+  });
+
+  it("retries a thrown network error and succeeds on a later attempt", async () => {
+    const { fetchImpl, executeCalls } = countingFetch((n) => {
+      if (n < 2) throw new Error("ECONNRESET");
+      return json({ id: "exec-net" });
+    });
+    const exec = await relayWith(fetchImpl).executeMethod("m", {});
+    expect(exec.executionId).toBe("exec-net");
+    expect(executeCalls()).toBe(2);
+  });
+
+  it("does NOT retry a 4xx (permanent client error) — fails fast", async () => {
+    const { fetchImpl, executeCalls } = countingFetch(
+      () => new Response("bad params", { status: 400 }),
+    );
+    await expect(relayWith(fetchImpl).executeMethod("m", {})).rejects.toThrow(/HTTP 400/);
+    expect(executeCalls()).toBe(1); // no retry on 4xx
+  });
+
+  it("gives up after maxAttempts of transient failures", async () => {
+    const { fetchImpl, executeCalls } = countingFetch(
+      () => new Response("busy", { status: 502 }),
+    );
+    await expect(relayWith(fetchImpl, 3).executeMethod("m", {})).rejects.toThrow(/HTTP 502/);
+    expect(executeCalls()).toBe(3);
+  });
+
+  it("sends a stable Idempotency-Key, identical across retries and per-body", async () => {
+    const keys: string[] = [];
+    let n = 0;
+    const fetchImpl = (async (url: string | URL, init?: RequestInit) => {
+      if (url.toString().endsWith("/token")) {
+        return json({ access_token: "jwt", expires_in: 3600 });
+      }
+      const key = (init?.headers as Record<string, string> | undefined)?.["Idempotency-Key"];
+      keys.push(key ?? "<missing>");
+      n++;
+      // First call: one 503 then success → the retry must reuse the key.
+      return n < 2 ? new Response("busy", { status: 503 }) : json({ id: "ok" });
+    }) as unknown as typeof fetch;
+    const relay = relayWith(fetchImpl);
+
+    await relay.executeMethod("m", { a: 1n });
+    await relay.executeMethod("m", { a: 2n }); // different body → different key
+
+    // keys[0] and keys[1] are the retry of the same call → identical.
+    expect(keys[0]).toBe(keys[1]);
+    expect(keys[0]).toMatch(/^[0-9a-f]{64}$/); // sha256 hex
+    // keys[2] is a distinct logical call (different params) → different key.
+    expect(keys[2]).not.toBe(keys[0]);
   });
 });

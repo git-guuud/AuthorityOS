@@ -182,6 +182,126 @@ describe("oneShotWebhookHandler", () => {
     }
   });
 
+  it("is idempotent: a redelivered confirmation emits only once", () => {
+    const { privateKey, publicKeyB64 } = keypair();
+    const store = new Store();
+    const events = new EventBus();
+    const log: AuthorityEvent[] = [];
+    events.subscribe((e) => log.push(e));
+    seedTx(store, "1shot-exec-1");
+
+    const handler = oneShotWebhookHandler({ store, events, publicKeyB64 });
+    const event = signed(
+      baseEvent({
+        transactionExecutionId: "1shot-exec-1",
+        transactionReceipt: { transactionHash: "0xdeadbeef" },
+      }),
+      privateKey,
+    );
+
+    // 1Shot delivers at-least-once: the same confirmation lands twice.
+    const res1 = fakeRes();
+    handler({ body: event } as never, res1 as never);
+    const res2 = fakeRes();
+    handler({ body: event } as never, res2 as never);
+
+    // Both acked 200, but the tx transitioned only once → one emit.
+    expect(res1.statusCode).toBe(200);
+    expect(res2.statusCode).toBe(200);
+    expect(log).toHaveLength(1);
+  });
+
+  it("does not regress a confirmed tx when a stale 'submitted' arrives later", () => {
+    const { privateKey, publicKeyB64 } = keypair();
+    const store = new Store();
+    const events = new EventBus();
+    const log: AuthorityEvent[] = [];
+    events.subscribe((e) => log.push(e));
+    seedTx(store, "1shot-exec-1");
+
+    const handler = oneShotWebhookHandler({ store, events, publicKeyB64 });
+    // Confirmation lands first…
+    handler(
+      {
+        body: signed(
+          {
+            ...baseEvent({
+              transactionExecutionId: "1shot-exec-1",
+              transactionReceipt: { transactionHash: "0xdeadbeef" },
+            }),
+            eventName: "TransactionExecutionSuccess",
+          },
+          privateKey,
+        ),
+      } as never,
+      fakeRes() as never,
+    );
+    // …then a stale "submitted" arrives out of order.
+    handler(
+      {
+        body: signed(
+          {
+            ...baseEvent({ transactionExecutionId: "1shot-exec-1" }),
+            eventName: "TransactionExecutionSubmitted",
+          },
+          privateKey,
+        ),
+      } as never,
+      fakeRes() as never,
+    );
+
+    // Only the confirmation emitted; the terminal state was not regressed.
+    expect(log).toHaveLength(1);
+    if (log[0]!.type === "transaction.updated") {
+      expect(log[0]!.payload.status).toBe("confirmed");
+    }
+    expect(store.findTransactionByRelayerRef("1shot-exec-1")!.tx.status).toBe("confirmed");
+  });
+
+  it("advances through distinct states (submitted → confirmed), one emit each", () => {
+    const { privateKey, publicKeyB64 } = keypair();
+    const store = new Store();
+    const events = new EventBus();
+    const log: AuthorityEvent[] = [];
+    events.subscribe((e) => log.push(e));
+    // Seed as queued so 'submitted' is a real transition.
+    const tx = seedTx(store, "1shot-exec-1");
+    store.updateTransaction(tx.missionId, tx.id, { status: "queued" });
+
+    const handler = oneShotWebhookHandler({ store, events, publicKeyB64 });
+    handler(
+      {
+        body: signed(
+          {
+            ...baseEvent({ transactionExecutionId: "1shot-exec-1" }),
+            eventName: "TransactionExecutionSubmitted",
+          },
+          privateKey,
+        ),
+      } as never,
+      fakeRes() as never,
+    );
+    handler(
+      {
+        body: signed(
+          {
+            ...baseEvent({
+              transactionExecutionId: "1shot-exec-1",
+              transactionReceipt: { transactionHash: "0xabc123" },
+            }),
+            eventName: "TransactionExecutionSuccess",
+          },
+          privateKey,
+        ),
+      } as never,
+      fakeRes() as never,
+    );
+
+    expect(log).toHaveLength(2);
+    expect(log.map((e) => (e.type === "transaction.updated" ? e.payload.status : "")))
+      .toEqual(["submitted", "confirmed"]);
+  });
+
   it("acks 200 but emits nothing when no tx matches the relayerRef (mock path)", () => {
     const { privateKey, publicKeyB64 } = keypair();
     const events = new EventBus();
