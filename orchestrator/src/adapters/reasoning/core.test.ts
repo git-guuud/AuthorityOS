@@ -90,8 +90,9 @@ describe("mapOrgPlan", () => {
 
 describe("mapAgentActions", () => {
   const agentBudget = budget("20000000"); // 20 USDC
+  const SELLER = "http://seller.test"; // injected so endpoints are deterministic
 
-  it("computes price/sub-budget from shares and synthesizes a mock endpoint", () => {
+  it("computes price/sub-budget from shares and points the endpoint at the real seller", () => {
     const actions = mapAgentActions(
       {
         actions: [
@@ -106,13 +107,15 @@ describe("mapAgentActions", () => {
         ],
       },
       agentBudget,
+      SELLER,
     );
 
     expect(actions).toEqual([
       {
         type: "buy-capability",
         name: "Premium Trend Data Feed",
-        endpoint: "https://x402.mock/premium-trend-data-feed",
+        // A real, paywalled seller route — what the x402 buyer will GET.
+        endpoint: "http://seller.test/capabilities/trend-data",
         price: "3000000", // 15% of 20 USDC
       },
       {
@@ -125,10 +128,23 @@ describe("mapAgentActions", () => {
     ]);
   });
 
+  it("routes analytics-flavoured capabilities to the seller's analytics feed", () => {
+    const actions = mapAgentActions(
+      { actions: [{ type: "buy-capability", name: "Market Analytics & Growth", priceShare: 0.1 }] },
+      agentBudget,
+      SELLER,
+    );
+    expect(actions[0]).toMatchObject({
+      type: "buy-capability",
+      endpoint: "http://seller.test/capabilities/analytics",
+    });
+  });
+
   it("appends a report-done when the model omits one", () => {
     const actions = mapAgentActions(
       { actions: [{ type: "buy-capability", name: "X", priceShare: 0.1 }] },
       agentBudget,
+      SELLER,
     );
     expect(actions.at(-1)).toEqual({ type: "report-done", summary: "Done." });
   });
@@ -208,7 +224,9 @@ describe("StructuredReasoningAdapter (fake LLM — no network)", () => {
         ],
       },
     });
-    const adapter = new StructuredReasoningAdapter(llm);
+    const adapter = new StructuredReasoningAdapter(llm, {
+      capabilitiesBaseUrl: "http://seller.test",
+    });
 
     const actions = await adapter.planAgentActions({
       agentRole: "Research Agent",
@@ -220,7 +238,8 @@ describe("StructuredReasoningAdapter (fake LLM — no network)", () => {
       {
         type: "buy-capability",
         name: "Oracle",
-        endpoint: "https://x402.mock/oracle",
+        // Resolved to the seller's real (non-analytics) paywalled route.
+        endpoint: "http://seller.test/capabilities/trend-data",
         price: "5000000", // 25% of 20 USDC
       },
       { type: "report-done", summary: "ok" },

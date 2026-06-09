@@ -9,8 +9,11 @@ export {
   ReasoningError,
   mapOrgPlan,
   mapAgentActions,
+  capabilityEndpoint,
+  defaultCapabilitiesBaseUrl,
   ORG_PLAN_SCHEMA,
   AGENT_ACTIONS_SCHEMA,
+  type ReasoningOptions,
   type StructuredLLM,
   type CompleteArgs,
 } from "./core.js";

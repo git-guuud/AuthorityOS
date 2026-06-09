@@ -15,9 +15,10 @@
  * base-unit amounts. We compute the on-chain `TokenAmount` here (basis-point
  * bigint math), so budgets are exact and the model can't emit absurd integers.
  *
- * NOTE: this is the brain only — no TxReceipts, no chain work. The capability
- * `endpoint` it emits stays `x402.mock/*` because the payment/x402 side is still
- * stubbed (Day 5). The reasoning itself is real.
+ * NOTE: this is the brain only — no TxReceipts, no chain work. But the capability
+ * `endpoint` it emits is REAL: it points at the running x402 seller
+ * (services/capabilities), because the real buyer (PaymentPort) GETs whatever URL
+ * it's handed and expects a 402 challenge. See {@link capabilityEndpoint}.
  */
 
 import type { TokenAmount } from "@authorityos/shared";
@@ -51,14 +52,41 @@ function applyShare(amount: TokenAmount, share: number): TokenAmount {
   return ((BigInt(amount) * bps) / 10_000n).toString();
 }
 
-/** Stable mock x402 endpoint for a capability name (payment side still stubbed). */
-function mockEndpoint(name: string): string {
-  const slug =
-    name
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, "-")
-      .replace(/^-+|-+$/g, "") || "capability";
-  return `https://x402.mock/${slug}`;
+// ─── Real seller endpoint resolution ──────────────────────────────────────────
+
+/**
+ * The running x402 seller's base URL. The capability `endpoint` we emit must be a
+ * URL the seller (services/capabilities) actually paywalls, because the real
+ * buyer (PaymentPort) GETs whatever URL it's handed and expects a 402 challenge.
+ * Defaults to the local capabilities service; override with `CAPABILITIES_BASE_URL`
+ * (e.g. when the seller runs on another host in the demo).
+ */
+export function defaultCapabilitiesBaseUrl(): string {
+  const explicit = process.env.CAPABILITIES_BASE_URL?.trim();
+  if (explicit) return explicit.replace(/\/+$/, "");
+  const port = process.env.CAPABILITIES_PORT?.trim() || "4402";
+  return `http://localhost:${port}`;
+}
+
+/**
+ * Map a model-named capability onto one of the seller's real paywalled routes.
+ *
+ * The brain names capabilities freely ("Premium NFT Market Data Feed"); the
+ * seller sells a small fixed menu (see services/capabilities/canned.ts). We
+ * resolve onto that menu so the buyer always lands on a real 402: analytics-
+ * flavoured asks → the analytics feed, everything else → the premium trend-data
+ * feed (the demo's primary path). This is the brain's client-side view of the
+ * catalog — the only seller coupling, kept deliberately tiny.
+ */
+function sellerRoute(name: string): string {
+  return /analyt|market[\s-]*size|growth|\btam\b|valuation/i.test(name)
+    ? "/capabilities/analytics"
+    : "/capabilities/trend-data";
+}
+
+/** Real x402 seller endpoint for a bought capability (what the buyer will GET). */
+export function capabilityEndpoint(baseUrl: string, name: string): string {
+  return `${baseUrl.replace(/\/+$/, "")}${sellerRoute(name)}`;
 }
 
 // ─── JSON schemas handed to the model (structured outputs) ────────────────────
@@ -218,6 +246,7 @@ interface RawAgentBudget {
 export function mapAgentActions(
   raw: unknown,
   budget: RawAgentBudget,
+  capabilitiesBaseUrl: string = defaultCapabilitiesBaseUrl(),
 ): AgentAction[] {
   if (!raw || typeof raw !== "object") {
     throw new ReasoningError("agent actions: expected an object");
@@ -239,7 +268,7 @@ export function mapAgentActions(
         out.push({
           type: "buy-capability",
           name: action.name,
-          endpoint: mockEndpoint(action.name),
+          endpoint: capabilityEndpoint(capabilitiesBaseUrl, action.name),
           price: applyShare(budget.allocated, clampShare(action.priceShare)),
         });
         break;
@@ -308,12 +337,28 @@ const ACTIONS_SYSTEM =
   "(3) report-done. Prefer 0–2 actions, then report done. Spend/redelegate conservatively as fractions " +
   "of your own budget. Reply only via the provided schema.";
 
+export interface ReasoningOptions {
+  /**
+   * The running x402 seller's base URL, handed into the capability `endpoint`s
+   * this adapter emits. Defaults to {@link defaultCapabilitiesBaseUrl}
+   * (`CAPABILITIES_BASE_URL` or the local seller).
+   */
+  capabilitiesBaseUrl?: string;
+}
+
 /**
  * The real ReasoningPort. Construct it with any {@link StructuredLLM} — see the
  * thin {@link VeniceReasoningAdapter} subclass that wires the default transport.
  */
 export class StructuredReasoningAdapter implements ReasoningPort {
-  constructor(protected readonly llm: StructuredLLM) {}
+  protected readonly capabilitiesBaseUrl: string;
+
+  constructor(
+    protected readonly llm: StructuredLLM,
+    opts: ReasoningOptions = {},
+  ) {
+    this.capabilitiesBaseUrl = opts.capabilitiesBaseUrl ?? defaultCapabilitiesBaseUrl();
+  }
 
   async planOrg({ goal, budget }: PlanOrgInput): Promise<OrgPlan> {
     const raw = await this.llm.complete({
@@ -338,6 +383,6 @@ export class StructuredReasoningAdapter implements ReasoningPort {
       schema: AGENT_ACTIONS_SCHEMA,
       schemaName: "agent_actions",
     });
-    return mapAgentActions(raw, budget);
+    return mapAgentActions(raw, budget, this.capabilitiesBaseUrl);
   }
 }

@@ -20,6 +20,7 @@ import {
   ReasoningError,
   StructuredReasoningAdapter,
   type CompleteArgs,
+  type ReasoningOptions,
   type StructuredLLM,
 } from "./core.js";
 
@@ -87,7 +88,7 @@ export class VeniceLLM implements StructuredLLM {
 
 /** ReasoningPort backed by Venice (sponsor track). */
 export class VeniceReasoningAdapter extends StructuredReasoningAdapter {
-  constructor(llm: StructuredLLM = new VeniceLLM()) {
-    super(llm);
+  constructor(llm: StructuredLLM = new VeniceLLM(), opts: ReasoningOptions = {}) {
+    super(llm, opts);
   }
 }

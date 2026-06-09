@@ -4,6 +4,10 @@
  * Returns a deterministic, demo-friendly org plan and per-agent action lists.
  * Budgets are computed as fractions of the input so the plan scales with
  * whatever budget the mission was granted. NO Venice call happens here.
+ *
+ * The *reasoning* is canned, but the capability `endpoint` it emits is REAL: it
+ * resolves to the running x402 seller via {@link capabilityEndpoint}, so even the
+ * deterministic demo path drives a genuine 402 → pay → settle round-trip.
  */
 
 import type {
@@ -13,6 +17,10 @@ import type {
   PlanOrgInput,
   ReasoningPort,
 } from "../../ports/index.js";
+import {
+  capabilityEndpoint,
+  defaultCapabilitiesBaseUrl,
+} from "../reasoning/core.js";
 
 /** Percentage of a bigint-string amount, floored. */
 function pct(amount: string, percent: bigint): string {
@@ -20,6 +28,11 @@ function pct(amount: string, percent: bigint): string {
 }
 
 export class MockReasoningAdapter implements ReasoningPort {
+  /** Real x402 seller base URL handed into the capability endpoints we emit. */
+  constructor(
+    private readonly capabilitiesBaseUrl: string = defaultCapabilitiesBaseUrl(),
+  ) {}
+
   async planOrg({ goal, budget }: PlanOrgInput): Promise<OrgPlan> {
     return {
       summary: `[MOCK] Org plan for "${goal}": delegate to a Research Agent (gather market data) and a Writer Agent (draft the brief).`,
@@ -50,7 +63,7 @@ export class MockReasoningAdapter implements ReasoningPort {
         {
           type: "buy-capability",
           name: "Premium Trend Data Feed",
-          endpoint: "https://x402.mock/trends",
+          endpoint: capabilityEndpoint(this.capabilitiesBaseUrl, "Premium Trend Data Feed"),
           price: pct(budget.allocated, 15n),
         },
         {
