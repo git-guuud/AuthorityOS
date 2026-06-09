@@ -1,9 +1,19 @@
 "use client";
 
 import { useState } from "react";
-import { useAccount } from "wagmi";
-import type { Mission } from "@authorityos/shared";
-import { createMission, usdcToSmallestUnit } from "@/lib/orchestrator";
+import { useAccount, usePublicClient, useWalletClient } from "wagmi";
+import type { PublicClient } from "viem";
+import type { Address, Mission } from "@authorityos/shared";
+import {
+  createMission,
+  fetchOrchestratorConfig,
+  postRootDelegation,
+  usdcToSmallestUnit,
+} from "@/lib/orchestrator";
+import {
+  buildUserRootSmartAccount,
+  signRootDelegation,
+} from "@/lib/rootDelegation";
 import { DEMO_MISSION } from "@/lib/demoMission";
 
 const STATUS_LABEL: Record<Mission["status"], string> = {
@@ -33,9 +43,12 @@ export function MissionPanel({
   onMissionCreated: (mission: Mission) => void;
 }) {
   const { address, isConnected } = useAccount();
+  const { data: walletClient } = useWalletClient();
+  const publicClient = usePublicClient();
   const [goal, setGoal] = useState<string>(DEMO_MISSION.goal);
   const [budgetUsdc, setBudgetUsdc] = useState<string>(DEMO_MISSION.budgetUsdc);
   const [submitting, setSubmitting] = useState(false);
+  const [phase, setPhase] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   async function launch(missionGoal: string, missionBudgetUsdc: string) {
@@ -44,16 +57,54 @@ export function MissionPanel({
     setError(null);
     try {
       const budget = usdcToSmallestUnit(missionBudgetUsdc);
-      const created = await createMission({
+      const config = await fetchOrchestratorConfig();
+
+      // Option A: when the orchestrator runs a real DelegationPort, the ROOT →
+      // Manager edge must be signed by the user's Smart Account in the browser.
+      // Otherwise (mock) we keep the one-call path with the plain EOA as root.
+      let rootAccountAddress: string = address;
+      let rootSA: Awaited<
+        ReturnType<typeof buildUserRootSmartAccount>
+      > | null = null;
+      if (config.rootDelegationRequired) {
+        if (!walletClient || !publicClient) {
+          throw new Error("Wallet not ready to sign the root delegation");
+        }
+        setPhase("Preparing your Smart Account…");
+        rootSA = await buildUserRootSmartAccount({
+          walletClient,
+          // wagmi and the toolkit each resolve their own (identical) viem copy,
+          // so TS sees two unrelated PublicClient types — same client at runtime.
+          publicClient: publicClient as unknown as PublicClient,
+        });
+        rootAccountAddress = rootSA.address;
+      }
+
+      const { mission, rootDelegation } = await createMission({
         goal: missionGoal,
         budget,
-        rootAccount: address,
+        rootAccount: rootAccountAddress,
       });
-      onMissionCreated(created);
+
+      if (rootDelegation.required && rootSA) {
+        setPhase("Awaiting your signature in MetaMask…");
+        const wire = await signRootDelegation({
+          rootAccount: rootSA,
+          managerAddress: rootDelegation.managerAddress as Address,
+          chainId: rootDelegation.chainId,
+          tokenAddress: rootDelegation.tokenAddress as Address,
+          budgetCap: rootDelegation.budgetCap,
+        });
+        setPhase("Granting authority to the Manager…");
+        await postRootDelegation(mission.id, wire);
+      }
+
+      onMissionCreated(mission);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Failed to create mission");
     } finally {
       setSubmitting(false);
+      setPhase(null);
     }
   }
 
@@ -114,7 +165,7 @@ export function MissionPanel({
         {!isConnected
           ? "Connect wallet first"
           : submitting
-            ? "Launching…"
+            ? (phase ?? "Launching…")
             : running
               ? "Mission in progress"
               : "Launch mission"}
@@ -169,9 +220,10 @@ export function MissionPanel({
       )}
 
       <p className="mt-auto text-[10px] leading-relaxed text-slate-600">
-        Day 1 scaffold: the lifecycle is currently MOCKED end-to-end. Real
-        ERC-7710 delegations (via 1Shot), Venice planning, and x402 purchases
-        land in later milestones — see TODO.md.
+        When the orchestrator runs the real DelegationPort, launching prompts you
+        to sign the root → Manager ERC-7710 delegation from your MetaMask Smart
+        Account — a real, budget-capped grant. Deeper edges are signed by the
+        agent Smart Accounts; x402 purchases and 1Shot revocation follow.
       </p>
     </div>
   );

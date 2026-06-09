@@ -62,6 +62,19 @@ app.get("/health", (_req, res) => {
 });
 
 /**
+ * Launch-time config the web needs before creating a mission. `rootDelegationRequired`
+ * tells the UI whether to run the Option A flow (build the user's Smart Account +
+ * sign the ROOT → Manager delegation in the browser) vs. the one-call mock path.
+ */
+app.get("/config", (_req, res) => {
+  res.json({
+    rootDelegationRequired,
+    chainId: CHAIN_ID,
+    tokenAddress: PAYMENT_TOKEN_ADDRESS,
+  });
+});
+
+/**
  * 1Shot relayer webhook: signed transaction-status updates pushed here (the
  * `destinationUrl` we register per relayed tx). Verifies the Ed25519 signature,
  * correlates to the recorded transaction via `relayerRef`, and emits a

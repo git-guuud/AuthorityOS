@@ -3,6 +3,11 @@ packages:
   - "orchestrator"
   - "web"
   - "services/*"
+# Pin a single viem across the tree so wagmi, the MetaMask Delegation Toolkit,
+# and our app share one set of viem types (counterfactual SAs + signed
+# delegations pass between them — two viem copies break structural type identity).
+overrides:
+  viem: "2.52.2"
 allowBuilds:
   bufferutil: true
   esbuild: true
