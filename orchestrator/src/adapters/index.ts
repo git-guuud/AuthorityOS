@@ -20,10 +20,18 @@
  *   DELEGATION_PROVIDER=mock    `mocked: true` receipts (no chain / no 1Shot)
  *   (unset)                     mock
  *
+ *   PAYMENT_PROVIDER=real       x402 buyer that pays paywalled capabilities by
+ *                               redeeming the agent's ERC-7710 delegation (Option
+ *                               A). IMPLIES real delegation (it redeems the
+ *                               delegations that port holds) ⇒ real identity.
+ *   PAYMENT_PROVIDER=mock       canned payload + `mocked: true` payment tx
+ *   (unset)                     mock
+ *
  * The real identity + delegation adapters SHARE one AgentKeystore (and its public
  * client), built once here, so an agent signs its own sub-delegations/redemptions
- * with the same Smart Account the engine delegated to. Payment stays mock until
- * the x402 buyer lands. See memory: reasoning-provider-plan, payment-model-option-a.
+ * with the same Smart Account the engine delegated to. The real PaymentPort reuses
+ * the same DelegationPort instance as its redemption source. See memory:
+ * reasoning-provider-plan, payment-model-option-a.
  */
 
 import { createPublicClient, http, type PublicClient } from "viem";
@@ -37,6 +45,7 @@ import {
   OneShotRelayClient,
   RealDelegationAdapter,
   RealIdentityAdapter,
+  RealPaymentAdapter,
 } from "./onchain/index.js";
 
 // Re-export so the HTTP layer can feature-detect a real (Option A) DelegationPort.
@@ -59,10 +68,13 @@ export function createPorts(): Ports {
 
   const wantIdentity = (process.env.IDENTITY_PROVIDER ?? "").toLowerCase() === "real";
   const wantDelegation = (process.env.DELEGATION_PROVIDER ?? "").toLowerCase() === "real";
+  const wantPayment = (process.env.PAYMENT_PROVIDER ?? "").toLowerCase() === "real";
 
-  // The real DelegationPort signs *as* the agents the IdentityPort minted, so it
-  // needs the same keystore — real delegation implies real identity.
-  if (wantIdentity || wantDelegation) {
+  // Dependency chain: the real x402 buyer redeems the agents' real delegations,
+  // and the real DelegationPort signs *as* the agents the IdentityPort minted.
+  // So real payment ⇒ real delegation ⇒ real identity (one shared keystore).
+  const needDelegation = wantDelegation || wantPayment;
+  if (wantIdentity || needDelegation) {
     // Public client for the chain's RPC — used by the keystore to derive each
     // agent's counterfactual Smart Account address. Built once and shared so an
     // agent has exactly one identity across the identity + delegation ports.
@@ -74,26 +86,46 @@ export function createPorts(): Ports {
     ports.identity = new RealIdentityAdapter(keystore);
     console.log("[adapters] identity: REAL (counterfactual MetaMask Smart Accounts)");
 
-    if (wantDelegation) {
+    const chainId = Number(process.env.CHAIN_ID ?? 84532);
+    if (needDelegation) {
       const relay = new OneShotRelayClient({
         apiKey: process.env.ONESHOT_API_KEY ?? "",
         apiSecret: process.env.ONESHOT_API_SECRET ?? "",
         baseUrl: process.env.ONESHOT_BASE_URL ?? "https://api.1shotapi.com/v0",
       });
-      ports.delegation = new RealDelegationAdapter(keystore, relay, {
-        chainId: Number(process.env.CHAIN_ID ?? 84532),
+      const delegation = new RealDelegationAdapter(keystore, relay, {
+        chainId,
         tokenAddress: (process.env.PAYMENT_TOKEN_ADDRESS ?? "") as Address,
         delegationMethodId: process.env.ONESHOT_DELEGATION_METHOD_ID ?? "",
       });
+      ports.delegation = delegation;
       console.log(
         "[adapters] delegation: REAL (ERC-7710 off-chain sign + 1Shot revoke relay)",
       );
+
+      if (wantPayment) {
+        // The real x402 buyer redeems the agents' ERC-7710 delegations (Option A),
+        // so the DelegationPort doubles as its RedemptionProvider — they must be
+        // the same instance (it holds the signed delegations to redeem).
+        ports.payment = new RealPaymentAdapter(delegation, {
+          network: process.env.X402_NETWORK ?? `eip155:${chainId}`,
+          explorerTxBaseUrl:
+            process.env.EXPLORER_TX_BASE_URL ?? "https://sepolia.basescan.org/tx/",
+        });
+        console.log(
+          "[adapters] payment: REAL (x402 buyer — ERC-7710 delegated settlement)",
+        );
+      } else {
+        console.log("[adapters] payment: MOCK (no x402 settlement)");
+      }
     } else {
       console.log("[adapters] delegation: MOCK (no chain / no 1Shot)");
+      console.log("[adapters] payment: MOCK (no x402 settlement)");
     }
   } else {
     console.log("[adapters] identity: MOCK (deterministic key-less addresses)");
     console.log("[adapters] delegation: MOCK (no chain / no 1Shot)");
+    console.log("[adapters] payment: MOCK (no x402 settlement)");
   }
 
   return ports;

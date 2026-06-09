@@ -39,6 +39,7 @@ import {
   type DeleGatorEnvironment,
   type Delegation as ToolkitDelegation,
 } from "@metamask/delegation-toolkit";
+import { encodePermissionContexts } from "@metamask/delegation-toolkit/utils";
 import type { Address, SignedDelegationWire } from "@authorityos/shared";
 import type {
   DelegateParams,
@@ -47,6 +48,11 @@ import type {
   RevokeParams,
   TxReceipt,
 } from "../../ports/index.js";
+import type {
+  DelegationRedemption,
+  RedemptionContext,
+  RedemptionProvider,
+} from "./payment.js";
 import type { AgentKeystore } from "./keystore.js";
 import type { OneShotRelayClient } from "./oneshot.js";
 
@@ -87,7 +93,9 @@ export interface RealDelegationConfig {
   delegationMethodId: string;
 }
 
-export class RealDelegationAdapter implements DelegationPort, RootDelegationSink {
+export class RealDelegationAdapter
+  implements DelegationPort, RootDelegationSink, RedemptionProvider
+{
   private readonly environment: DeleGatorEnvironment;
   /** delegationRef → the signed delegation, so `revoke` can rebuild the struct. */
   private readonly signed = new Map<string, SignedDelegation>();
@@ -98,6 +106,12 @@ export class RealDelegationAdapter implements DelegationPort, RootDelegationSink
    * `sign()` returns it as a REAL grant for that edge.
    */
   private readonly preSignedEdges = new Map<string, SignedDelegation>();
+  /**
+   * delegate address (lowercased) → its inbound signed delegation. The real
+   * x402 PaymentPort looks an agent up here to redeem its delegation when it
+   * pays (Option A — {@link buildRedemption}).
+   */
+  private readonly byDelegate = new Map<string, SignedDelegation>();
 
   constructor(
     private readonly keystore: AgentKeystore,
@@ -142,6 +156,7 @@ export class RealDelegationAdapter implements DelegationPort, RootDelegationSink
       edgeKey(wire.delegator, wire.delegate),
       signedDelegation,
     );
+    this.byDelegate.set(wire.delegate.toLowerCase(), signedDelegation);
     console.log(
       `[delegation] ingested browser-signed root delegation ` +
         `${wire.delegator} → ${wire.delegate} (ref ${delegationRef.slice(0, 12)}…)`,
@@ -209,6 +224,7 @@ export class RealDelegationAdapter implements DelegationPort, RootDelegationSink
     // stable, so `revoke` can find this exact signed struct to disable.
     const delegationRef = keccak256(signature);
     this.signed.set(delegationRef, signedDelegation);
+    this.byDelegate.set(params.toAddress.toLowerCase(), signedDelegation);
 
     return {
       delegationRef,
@@ -264,6 +280,39 @@ export class RealDelegationAdapter implements DelegationPort, RootDelegationSink
       relayerRef: execution.executionId,
       explorerUrl: null,
       mocked: false,
+    };
+  }
+
+  /**
+   * Build the ERC-7710 redemption for a buyer agent's x402 spend (Option A —
+   * {@link RedemptionProvider}, consumed by the real PaymentPort). We look up the
+   * agent's inbound signed delegation and ABI-encode it as the `permissionContext`
+   * the facilitator redeems; the `delegator` is the account whose USDC moves.
+   *
+   * Flagged: each edge is currently signed as an independent ROOT_AUTHORITY-rooted
+   * grant, so the context is the single inbound delegation. A *live* settlement of
+   * a multi-hop spend additionally needs true parent-chaining (a DelegationPort
+   * follow-up) and the root Smart Account funded with USDC (myTasks.md). The
+   * encoding itself is real toolkit output.
+   */
+  async buildRedemption(ctx: RedemptionContext): Promise<DelegationRedemption> {
+    const signed = this.byDelegate.get(ctx.buyerAddress.toLowerCase());
+    if (!signed) {
+      throw new Error(
+        `[delegation] no delegation held for buyer ${ctx.buyerAddress}; ` +
+          `cannot redeem an x402 payment (agent was never delegated to)`,
+      );
+    }
+    const [permissionContext] = encodePermissionContexts([[signed]]);
+    if (!permissionContext) {
+      throw new Error(
+        `[delegation] failed to encode permission context for ${ctx.buyerAddress}`,
+      );
+    }
+    return {
+      delegationManager: this.environment.DelegationManager as Hex,
+      permissionContext,
+      delegator: signed.delegator as Hex,
     };
   }
 }

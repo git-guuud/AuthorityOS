@@ -142,6 +142,74 @@ describe("RealDelegationAdapter — off-chain creation", () => {
   });
 });
 
+describe("RealDelegationAdapter — buildRedemption (x402 PaymentPort source)", () => {
+  it("encodes the buyer's inbound delegation as a permission context", async () => {
+    const keystore = new AgentKeystore(client, "deleg-seed");
+    const parent = await keystore.create();
+    const buyer = await keystore.create();
+    const { relay } = fakeRelay(() => json({}));
+    const adapter = new RealDelegationAdapter(keystore, relay, config);
+
+    // The agent must hold a delegation before it can redeem one to pay.
+    await adapter.delegate({
+      missionId: "m1",
+      fromAddress: parent.address,
+      toAddress: buyer.address,
+      budgetCap: "50000000",
+      caveats: [],
+    });
+
+    const redemption = await adapter.buildRedemption({
+      buyerAddress: buyer.address,
+      amount: 500000n,
+      asset: USDC,
+      payTo: "0x1111111111111111111111111111111111111111",
+    });
+
+    // Real toolkit output: the DelegationManager + the delegator whose funds move,
+    // and a non-empty ABI-encoded permission context.
+    expect(redemption.delegationManager).toBe(
+      getDeleGatorEnvironment(baseSepolia.id).DelegationManager,
+    );
+    expect(redemption.delegator.toLowerCase()).toBe(parent.address.toLowerCase());
+    expect(isHex(redemption.permissionContext)).toBe(true);
+    expect(redemption.permissionContext.length).toBeGreaterThan(2);
+  });
+
+  it("throws for a buyer that was never delegated to (nothing to redeem)", async () => {
+    const keystore = new AgentKeystore(client, "deleg-seed");
+    const { relay } = fakeRelay(() => json({}));
+    const adapter = new RealDelegationAdapter(keystore, relay, config);
+
+    await expect(
+      adapter.buildRedemption({
+        buyerAddress: "0x9999999999999999999999999999999999999999",
+        amount: 1n,
+        asset: USDC,
+        payTo: "0x1111111111111111111111111111111111111111",
+      }),
+    ).rejects.toThrow(/no delegation held/i);
+  });
+
+  it("redeems a browser-ingested root delegation by delegate address", async () => {
+    const keystore = new AgentKeystore(client, "deleg-seed");
+    const manager = await keystore.create();
+    const { relay } = fakeRelay(() => json({}));
+    const adapter = new RealDelegationAdapter(keystore, relay, config);
+    const { wire } = await signedRootWire({ managerAddress: manager.address });
+
+    adapter.ingestSignedRootDelegation(wire);
+    const redemption = await adapter.buildRedemption({
+      buyerAddress: manager.address,
+      amount: 1n,
+      asset: USDC,
+      payTo: "0x1111111111111111111111111111111111111111",
+    });
+    expect(redemption.delegator.toLowerCase()).toBe(wire.delegator.toLowerCase());
+    expect(isHex(redemption.permissionContext)).toBe(true);
+  });
+});
+
 describe("RealDelegationAdapter — revoke (1Shot relay)", () => {
   it("relays disableDelegation and returns a submitted receipt with the execution id", async () => {
     const keystore = new AgentKeystore(client, "deleg-seed");

@@ -1,8 +1,17 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createPorts } from "./index.js";
-import { MockReasoningAdapter, MockIdentityAdapter, MockDelegationAdapter } from "./mock/index.js";
+import {
+  MockReasoningAdapter,
+  MockIdentityAdapter,
+  MockDelegationAdapter,
+  MockPaymentAdapter,
+} from "./mock/index.js";
 import { VeniceReasoningAdapter } from "./reasoning/index.js";
-import { RealIdentityAdapter, RealDelegationAdapter } from "./onchain/index.js";
+import {
+  RealIdentityAdapter,
+  RealDelegationAdapter,
+  RealPaymentAdapter,
+} from "./onchain/index.js";
 
 /** createPorts() reads env to pick the reasoning brain — keep these isolated. */
 describe("createPorts (reasoning provider selection)", () => {
@@ -119,5 +128,47 @@ describe("createPorts (delegation provider selection)", () => {
 
   it("defaults to the mock delegation when unset", () => {
     expect(createPorts().delegation).toBeInstanceOf(MockDelegationAdapter);
+  });
+});
+
+/** Payment is selectable mock ↔ real; real payment implies real delegation+identity. */
+describe("createPorts (payment provider selection)", () => {
+  const saved = { ...process.env };
+
+  beforeEach(() => {
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    delete process.env.REASONING_PROVIDER;
+    delete process.env.VENICE_API_KEY;
+    delete process.env.IDENTITY_PROVIDER;
+    delete process.env.DELEGATION_PROVIDER;
+    delete process.env.PAYMENT_PROVIDER;
+  });
+  afterEach(() => {
+    process.env = { ...saved };
+    vi.restoreAllMocks();
+  });
+
+  it("uses the real x402 buyer when PAYMENT_PROVIDER=real", () => {
+    process.env.PAYMENT_PROVIDER = "real";
+    expect(createPorts().payment).toBeInstanceOf(RealPaymentAdapter);
+  });
+
+  it("real payment forces real delegation + identity (it redeems their delegations)", () => {
+    process.env.PAYMENT_PROVIDER = "real";
+    const ports = createPorts();
+    expect(ports.payment).toBeInstanceOf(RealPaymentAdapter);
+    expect(ports.delegation).toBeInstanceOf(RealDelegationAdapter);
+    expect(ports.identity).toBeInstanceOf(RealIdentityAdapter);
+  });
+
+  it("real delegation alone leaves payment mock", () => {
+    process.env.DELEGATION_PROVIDER = "real";
+    const ports = createPorts();
+    expect(ports.delegation).toBeInstanceOf(RealDelegationAdapter);
+    expect(ports.payment).toBeInstanceOf(MockPaymentAdapter);
+  });
+
+  it("defaults to the mock payment when unset", () => {
+    expect(createPorts().payment).toBeInstanceOf(MockPaymentAdapter);
   });
 });

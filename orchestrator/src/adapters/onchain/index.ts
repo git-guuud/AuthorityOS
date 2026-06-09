@@ -10,3 +10,10 @@ export { RealIdentityAdapter } from "./identity.js";
 export { RealDelegationAdapter, isRootDelegationSink } from "./delegation.js";
 export type { RealDelegationConfig, RootDelegationSink } from "./delegation.js";
 export { OneShotRelayClient } from "./oneshot.js";
+export { RealPaymentAdapter, isRedemptionProvider } from "./payment.js";
+export type {
+  RealPaymentConfig,
+  RedemptionProvider,
+  RedemptionContext,
+  DelegationRedemption,
+} from "./payment.js";
