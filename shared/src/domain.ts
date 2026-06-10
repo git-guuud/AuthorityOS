@@ -81,7 +81,7 @@ export interface Agent {
 // ─── Delegation (graph edge) ─────────────────────────────────────────────────
 
 export type DelegationStatus =
-  | "pending" // relayed via 1Shot, awaiting confirmation
+  | "pending" // submitted on-chain, awaiting confirmation
   | "active"
   | "revoking"
   | "revoked";
@@ -112,7 +112,7 @@ export interface Delegation {
    * edge) delegations.
    */
   delegationRef: string | null;
-  /** Tx that created this delegation on-chain (via 1Shot). */
+  /** Tx that created this delegation (off-chain ERC-7710 signature). */
   creationTxId: string | null;
   /** Tx that revoked it, once dissolved. */
   revocationTxId: string | null;
@@ -165,7 +165,7 @@ export interface Capability {
   createdAt: ISODateTime;
 }
 
-// ─── Transaction (relayed via 1Shot) ─────────────────────────────────────────
+// ─── Transaction (on-chain authority action) ─────────────────────────────────
 
 export type TxKind =
   | "account-upgrade"
@@ -182,11 +182,9 @@ export interface Transaction {
   kind: TxKind;
   status: TxStatus;
   hash: TxHash | null;
-  /** 1Shot relayer's own id for correlating webhooks. */
-  relayerRef: string | null;
   /** Block explorer URL once we have a hash. */
   explorerUrl: string | null;
-  /** True if produced by a mock/stub rather than a real relayer call. */
+  /** True if produced by a mock/stub rather than a real on-chain action. */
   mocked: boolean;
   createdAt: ISODateTime;
   updatedAt: ISODateTime;

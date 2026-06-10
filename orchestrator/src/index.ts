@@ -16,7 +16,6 @@ import type { AgentIdentity } from "./ports/index.js";
 import { store } from "./store.js";
 import { createPorts, isRootDelegationSink } from "./adapters/index.js";
 import { OrchestrationEngine, SequentialIds, SystemClock } from "./engine/index.js";
-import { oneShotWebhookHandler } from "./webhooks/oneshot.js";
 
 const PORT = Number(process.env.ORCHESTRATOR_PORT ?? 4000);
 const CHAIN_ID = Number(process.env.CHAIN_ID ?? 84532);
@@ -24,7 +23,7 @@ const PAYMENT_TOKEN_ADDRESS = process.env.PAYMENT_TOKEN_ADDRESS ?? "";
 
 // Ports wired via createPorts(): the ReasoningPort is REAL (Venice, when
 // VENICE_API_KEY / REASONING_PROVIDER=venice is set); the on-chain ports are
-// env-selected (mock vs real ERC-7710 / 1Shot). Built once and shared between
+// env-selected (mock vs real ERC-7710 / x402). Built once and shared between
 // the engine and the HTTP layer (which needs the IdentityPort to pre-mint the
 // Manager and the DelegationPort to ingest the browser-signed root delegation).
 const ports = createPorts();
@@ -73,22 +72,6 @@ app.get("/config", (_req, res) => {
     tokenAddress: PAYMENT_TOKEN_ADDRESS,
   });
 });
-
-/**
- * 1Shot relayer webhook: signed transaction-status updates pushed here (the
- * `destinationUrl` we register per relayed tx). Verifies the Ed25519 signature,
- * correlates to the recorded transaction via `relayerRef`, and emits a
- * `transaction.updated` event so the graph reflects real confirmations. No-op
- * until a real relay sets `relayerRef` (mock txs have none). See webhooks/oneshot.
- */
-app.post(
-  "/webhooks/1shot",
-  oneShotWebhookHandler({
-    store,
-    events: eventBus,
-    publicKeyB64: process.env.ONESHOT_WEBHOOK_PUBLIC_KEY,
-  }),
-);
 
 /** List missions (snapshots without sub-collections). */
 app.get("/missions", (_req, res) => {
@@ -176,7 +159,7 @@ app.post("/missions", async (req, res) => {
 /**
  * Phase 2 of mission launch (Option A). Accept the browser-signed ROOT → Manager
  * ERC-7710 delegation, ingest it into the real DelegationPort (so that edge is a
- * REAL grant, and `revoke` can later disable it), then start the engine reusing
+ * REAL grant, and `revoke` can later tear it down), then start the engine reusing
  * the pre-minted Manager identity.
  */
 app.post("/missions/:id/root-delegation", (req, res) => {

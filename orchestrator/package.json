@@ -13,7 +13,6 @@
     "spike:reason": "tsx spikes/reason.ts",
     "spike:delegation": "tsx spikes/delegation.ts",
     "spike:redelegation": "tsx spikes/redelegation.ts",
-    "spike:oneshot": "tsx spikes/oneshot.ts",
     "spike:x402": "tsx spikes/x402.ts",
     "spikes": "tsx spikes/all.ts",
     "lint": "echo \"(orchestrator) no lint configured\" "

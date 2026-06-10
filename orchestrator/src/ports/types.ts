@@ -15,7 +15,7 @@ import type {
 } from "@authorityos/shared";
 
 /**
- * The result of a single relayed on-chain action (delegate / redelegate /
+ * The result of a single on-chain authority action (delegate / redelegate /
  * revoke / x402 payment). Every port that touches the chain returns one of
  * these; the engine turns it into a persisted {@link Transaction} and emits a
  * `transaction.updated` event.
@@ -27,8 +27,6 @@ export interface TxReceipt {
   kind: TxKind;
   status: TxStatus;
   hash: TxHash | null;
-  /** 1Shot relayer id for correlating webhooks; null until a real relay. */
-  relayerRef: string | null;
   explorerUrl: string | null;
   mocked: boolean;
 }

@@ -2,9 +2,9 @@
  * OrchestrationEngine — drives a mission's authority lifecycle.
  *
  * The engine owns the *sequence* of authority decisions and keeps the mission
- * store and the event stream consistent. It performs NO chain / Venice / x402 /
- * 1Shot work itself — every such action goes through a {@link Ports} interface,
- * so swapping the mock adapters for real ones (Days 3–5) never touches this file.
+ * store and the event stream consistent. It performs NO chain / Venice / x402
+ * work itself — every such action goes through a {@link Ports} interface, so
+ * swapping the mock adapters for real ones (Days 3–5) never touches this file.
  *
  * Lifecycle (mirrors the demo script in design.md):
  *   root (Smart Account)
@@ -62,10 +62,10 @@ const MAX_AGENTS = 12;
  * Pacing beat between relaying a tx (submitted, in-flight) and its confirmation.
  * Gives the live graph a visible "authority in flight" phase — animated pending
  * edge / submitted tx — before it settles. With the mock adapters both phases
- * are synthesized locally and flagged `mocked: true`; the real 1Shot adapter
- * (Day 3) will drive confirmation from the relayer webhook through this same
- * submit → confirm seam. In tests `clock.sleep` is a no-op, so the two phases
- * still emit as distinct events without real delay.
+ * are synthesized locally and flagged `mocked: true`; the real x402 settlement
+ * drives a payment's confirmation (delegations settle off-chain) through this
+ * same submit → confirm seam. In tests `clock.sleep` is a no-op, so the two
+ * phases still emit as distinct events without real delay.
  */
 const CONFIRM_MS = 350;
 
@@ -498,7 +498,6 @@ export class OrchestrationEngine {
       kind: receipt.kind,
       status: receipt.status,
       hash: receipt.hash,
-      relayerRef: receipt.relayerRef,
       explorerUrl: receipt.explorerUrl,
       mocked: receipt.mocked,
       createdAt: now,
@@ -528,7 +527,6 @@ export class OrchestrationEngine {
     this.updateTx(state, txId, {
       status: receipt.status,
       hash: receipt.hash,
-      relayerRef: receipt.relayerRef,
       explorerUrl: receipt.explorerUrl,
     });
   }

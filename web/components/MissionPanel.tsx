@@ -223,7 +223,7 @@ export function MissionPanel({
         When the orchestrator runs the real DelegationPort, launching prompts you
         to sign the root → Manager ERC-7710 delegation from your MetaMask Smart
         Account — a real, budget-capped grant. Deeper edges are signed by the
-        agent Smart Accounts; x402 purchases and 1Shot revocation follow.
+        agent Smart Accounts; x402 purchases and off-chain revocation follow.
       </p>
     </div>
   );

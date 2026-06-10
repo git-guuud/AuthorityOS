@@ -3,7 +3,7 @@
  *
  * The engine depends ONLY on these interfaces. Each port has a clearly-marked
  * mock adapter today (`../adapters/mock`) and a real sponsor-backed adapter
- * later (Venice / 1Shot+ERC-7710 / x402). Swapping mock → real never touches
+ * later (Venice / ERC-7710 / x402). Swapping mock → real never touches
  * the engine.
  */
 

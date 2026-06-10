@@ -107,7 +107,7 @@ describe("createPorts (delegation provider selection)", () => {
     vi.restoreAllMocks();
   });
 
-  it("uses the real ERC-7710 + 1Shot delegation port when DELEGATION_PROVIDER=real", () => {
+  it("uses the real ERC-7710 delegation port when DELEGATION_PROVIDER=real", () => {
     process.env.DELEGATION_PROVIDER = "real";
     expect(createPorts().delegation).toBeInstanceOf(RealDelegationAdapter);
   });

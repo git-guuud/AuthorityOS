@@ -98,7 +98,6 @@ function transaction(p: Partial<Transaction> & Pick<Transaction, "id">): Transac
     kind: "delegation",
     status: "confirmed",
     hash: null,
-    relayerRef: null,
     explorerUrl: null,
     mocked: true,
     createdAt: AT,

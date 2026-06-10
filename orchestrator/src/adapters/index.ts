@@ -14,10 +14,10 @@
  *   (unset)                     mock (real on-chain delegation isn't wired yet)
  *
  *   DELEGATION_PROVIDER=real    ERC-7710 delegations signed off-chain (delegate/
- *                               redelegate) + `disableDelegation` revocation
- *                               relayed via 1Shot. IMPLIES real identity (the
- *                               delegator agents must be in the shared keystore).
- *   DELEGATION_PROVIDER=mock    `mocked: true` receipts (no chain / no 1Shot)
+ *                               redelegate) + off-chain revocation teardown.
+ *                               IMPLIES real identity (the delegator agents must
+ *                               be in the shared keystore).
+ *   DELEGATION_PROVIDER=mock    `mocked: true` receipts (no chain)
  *   (unset)                     mock
  *
  *   PAYMENT_PROVIDER=real       x402 buyer that pays paywalled capabilities by
@@ -42,7 +42,6 @@ import { createMockPorts } from "./mock/index.js";
 import { VeniceReasoningAdapter } from "./reasoning/index.js";
 import {
   AgentKeystore,
-  OneShotRelayClient,
   RealDelegationAdapter,
   RealIdentityAdapter,
   RealPaymentAdapter,
@@ -88,19 +87,13 @@ export function createPorts(): Ports {
 
     const chainId = Number(process.env.CHAIN_ID ?? 84532);
     if (needDelegation) {
-      const relay = new OneShotRelayClient({
-        apiKey: process.env.ONESHOT_API_KEY ?? "",
-        apiSecret: process.env.ONESHOT_API_SECRET ?? "",
-        baseUrl: process.env.ONESHOT_BASE_URL ?? "https://api.1shotapi.com/v0",
-      });
-      const delegation = new RealDelegationAdapter(keystore, relay, {
+      const delegation = new RealDelegationAdapter(keystore, {
         chainId,
         tokenAddress: (process.env.PAYMENT_TOKEN_ADDRESS ?? "") as Address,
-        delegationMethodId: process.env.ONESHOT_DELEGATION_METHOD_ID ?? "",
       });
       ports.delegation = delegation;
       console.log(
-        "[adapters] delegation: REAL (ERC-7710 off-chain sign + 1Shot revoke relay)",
+        "[adapters] delegation: REAL (ERC-7710 off-chain sign + off-chain revoke)",
       );
 
       if (wantPayment) {
@@ -119,12 +112,12 @@ export function createPorts(): Ports {
         console.log("[adapters] payment: MOCK (no x402 settlement)");
       }
     } else {
-      console.log("[adapters] delegation: MOCK (no chain / no 1Shot)");
+      console.log("[adapters] delegation: MOCK (no chain)");
       console.log("[adapters] payment: MOCK (no x402 settlement)");
     }
   } else {
     console.log("[adapters] identity: MOCK (deterministic key-less addresses)");
-    console.log("[adapters] delegation: MOCK (no chain / no 1Shot)");
+    console.log("[adapters] delegation: MOCK (no chain)");
     console.log("[adapters] payment: MOCK (no x402 settlement)");
   }
 

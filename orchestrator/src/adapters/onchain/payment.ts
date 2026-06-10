@@ -182,7 +182,6 @@ export class RealPaymentAdapter implements PaymentPort {
         kind: "x402-payment",
         status: "confirmed",
         hash,
-        relayerRef: null,
         explorerUrl: this.config.explorerTxBaseUrl
           ? `${this.config.explorerTxBaseUrl}${hash}`
           : null,

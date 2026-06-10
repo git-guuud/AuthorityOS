@@ -5,8 +5,8 @@
  *
  * Counterfactual only: derives the Smart Account address and produces a valid
  * ERC-1271 delegation signature. No on-chain deploy, no funds required — this
- * proves the toolkit + viem compose on Base Sepolia. Relaying the redeem tx is
- * the 1Shot job (Day 3).
+ * proves the toolkit + viem compose on Base Sepolia. The redeem tx is settled by
+ * the x402 facilitator at payment time (Day 5).
  */
 import { createPublicClient, http, type Hex } from "viem";
 import { baseSepolia } from "viem/chains";

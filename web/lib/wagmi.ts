@@ -7,7 +7,7 @@ import { injected } from "wagmi/connectors";
  * AuthorityOS comes from a MetaMask Smart Account, so injected is the path.
  *
  * TODO(Day 0): confirm baseSepolia is the testnet supported by Smart Accounts +
- * 1Shot + x402 together; swap the chain here if not. See myTasks.md.
+ * x402 together; swap the chain here if not. See myTasks.md.
  */
 export const wagmiConfig = createConfig({
   chains: [baseSepolia],

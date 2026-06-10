@@ -1,10 +1,10 @@
 /**
  * The mock port bundle wired into the orchestrator today. Replace each adapter
  * with its real sponsor-backed counterpart on the day noted in TODO.md:
- *   reasoning  → Venice          (Day 4)
- *   identity   → agent keys       (Day 3)
- *   delegation → ERC-7710 + 1Shot (Day 3)
- *   payment    → x402             (Day 5)
+ *   reasoning  → Venice      (Day 4)
+ *   identity   → agent keys   (Day 3)
+ *   delegation → ERC-7710     (Day 3)
+ *   payment    → x402         (Day 5)
  */
 
 import type { Ports } from "../../ports/index.js";

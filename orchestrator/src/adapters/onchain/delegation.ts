@@ -1,15 +1,15 @@
 /**
  * REAL DelegationPort — ERC-7710 authority flow backed by the shared
- * {@link AgentKeystore} (the agents' Smart Accounts) and 1Shot for gasless relay.
+ * {@link AgentKeystore} (the agents' Smart Accounts).
  *
- * Two distinct on-chain realities, per the design:
+ * Delegation lifecycle is entirely OFF-CHAIN in this design (Option A):
  *
  *   delegate / redelegate — CREATION IS OFF-CHAIN. An ERC-7710 delegation is an
  *     EIP-712 message; granting authority is just signing it (ERC-1271, via the
  *     delegator Smart Account). No tx, no gas, no funds — the same mechanic the
  *     Day-1 `spike:delegation` / `spike:redelegation` proved. We sign as the
  *     delegator SA the keystore controls, retain the signed delegation (so
- *     `revoke` can rebuild it), and return a REAL but hash-less receipt.
+ *     `revoke` can find it), and return a REAL but hash-less receipt.
  *
  *     The one exception is the ROOT → Manager edge: its delegator is the user's
  *     MetaMask Smart Account, signable only in the browser. That's a decided,
@@ -18,11 +18,14 @@
  *     receipt for any delegator it doesn't control — keeping every server-signable
  *     edge real and honestly flagging the single browser edge.
  *
- *   revoke — ON-CHAIN. Tearing a delegation down calls `disableDelegation` on the
- *     DelegationManager, relayed gaslessly through the 1Shot endpoint
- *     (`ONESHOT_DELEGATION_METHOD_ID`). We return a `submitted` receipt carrying
- *     the 1Shot execution id as `relayerRef`; the webhook receiver flips it to
- *     `confirmed` when the relayer reports back.
+ *   revoke — OFF-CHAIN TEARDOWN. The signed delegations live only here (the
+ *     orchestrator holds every grant; nothing is broadcast until a redemption
+ *     moves USDC). Revoking discards the signed delegation from this adapter so it
+ *     can never again be presented for redemption — which faithfully removes the
+ *     practical authority. There is no relayer: an on-chain `disableDelegation` is
+ *     delegator-gated (only the delegator SA may call it) and needs the SA
+ *     deployed + funded, out of scope for the demo. The receipt is REAL but
+ *     hash-less (symmetric with off-chain creation), not a stub.
  *
  * Delegations are PARENT-CHAINED (the `spike:redelegation` shape). The first
  * edge — root → Manager — is a ROOT_AUTHORITY grant (signed in the browser,
@@ -38,7 +41,6 @@ import { keccak256, type Hex, type Address as ViemAddress } from "viem";
 import {
   createDelegation,
   getDeleGatorEnvironment,
-  contracts,
   type DeleGatorEnvironment,
   type Delegation as ToolkitDelegation,
 } from "@metamask/delegation-toolkit";
@@ -57,7 +59,6 @@ import type {
   RedemptionProvider,
 } from "./payment.js";
 import type { AgentKeystore } from "./keystore.js";
-import type { OneShotRelayClient } from "./oneshot.js";
 
 /** A signed ERC-7710 delegation (the toolkit struct + its ERC-1271 signature). */
 type SignedDelegation = ToolkitDelegation & { signature: Hex };
@@ -92,15 +93,13 @@ export interface RealDelegationConfig {
   chainId: number;
   /** ERC-20 the budget cap is denominated in (USDC). */
   tokenAddress: Address;
-  /** 1Shot Transaction-endpoint id for `disableDelegation` (revocation relay). */
-  delegationMethodId: string;
 }
 
 export class RealDelegationAdapter
   implements DelegationPort, RootDelegationSink, RedemptionProvider
 {
   private readonly environment: DeleGatorEnvironment;
-  /** delegationRef → the signed delegation, so `revoke` can rebuild the struct. */
+  /** delegationRef → the signed delegation, so `revoke` can find + discard it. */
   private readonly signed = new Map<string, SignedDelegation>();
   /**
    * Browser-signed edges (Option A): "delegator→delegate" → signed delegation.
@@ -121,7 +120,6 @@ export class RealDelegationAdapter
 
   constructor(
     private readonly keystore: AgentKeystore,
-    private readonly relay: OneShotRelayClient,
     private readonly config: RealDelegationConfig,
   ) {
     this.environment = getDeleGatorEnvironment(config.chainId);
@@ -140,7 +138,7 @@ export class RealDelegationAdapter
   /**
    * Ingest a browser-signed root → Manager delegation (Option A). The UI signs
    * it as the user's Smart Account (the only place that key lives) and posts it;
-   * we reconstruct the toolkit struct, retain it (so `revoke` can rebuild it and
+   * we reconstruct the toolkit struct, retain it (so `revoke` can discard it and
    * so `sign()` returns it as real for that edge), and return its ref.
    */
   ingestSignedRootDelegation(wire: SignedDelegationWire): { delegationRef: string } {
@@ -191,12 +189,11 @@ export class RealDelegationAdapter
       return {
         delegationRef: keccak256(preSigned.signature),
         // A REAL ERC-7710 delegation (browser ERC-1271 signature); off-chain
-        // creation, so no relayed tx / hash. Not a stub → `mocked: false`.
+        // creation, so no tx / hash. Not a stub → `mocked: false`.
         tx: {
           kind,
           status: "confirmed",
           hash: null,
-          relayerRef: null,
           explorerUrl: null,
           mocked: false,
         },
@@ -253,12 +250,11 @@ export class RealDelegationAdapter
     return {
       delegationRef,
       // Off-chain creation: a REAL delegation (real ERC-1271 signature) but no
-      // relayed tx, so no hash. `mocked: false` — it is not a stub.
+      // tx, so no hash. `mocked: false` — it is not a stub.
       tx: {
         kind,
         status: "confirmed",
         hash: null,
-        relayerRef: null,
         explorerUrl: null,
         mocked: false,
       },
@@ -266,42 +262,42 @@ export class RealDelegationAdapter
   }
 
   /**
-   * Revoke a delegation on-chain: relay `disableDelegation` through 1Shot. The
-   * returned receipt is `submitted` (in-flight) carrying the 1Shot execution id;
-   * the webhook confirms it. A delegation we never signed server-side (the mocked
-   * root edge) can't be disabled here → a clearly-mocked revocation receipt.
+   * Revoke a delegation by tearing it down OFF-CHAIN. The signed delegation lives
+   * only in this adapter (nothing is broadcast until a redemption moves USDC), so
+   * forgetting it here means it can never again be presented for redemption — a
+   * faithful revocation of the practical authority. We drop the grant from every
+   * map (the ref index, the edge index, and the delegate's authority chain). A
+   * delegation we never held (unknown ref) → a clearly-mocked receipt.
    */
   async revoke(params: RevokeParams): Promise<TxReceipt> {
     const ref = params.delegation.delegationRef;
     const signedDelegation = ref ? this.signed.get(ref) : undefined;
-    if (!signedDelegation) {
+    if (!ref || !signedDelegation) {
       console.warn(
-        `[delegation] no signed delegation for ref ${ref ?? "<none>"} ` +
-          `(browser-signed/mock edge); returning a MOCKED revocation receipt`,
+        `[delegation] no signed delegation for ref ${ref ?? "<none>"}; ` +
+          `returning a MOCKED revocation receipt`,
       );
       return mockedTx("revocation");
     }
 
-    // `disableDelegation(Delegation)` calldata — the endpoint executes this method
-    // from its escrow wallet. 1Shot takes named params matching the configured
-    // ABI input; for disableDelegation that is the single `_delegation` struct.
-    // (Param name/shape must match the dashboard endpoint — see myTasks.md.)
-    // We also keep the encoded calldata to prove the struct round-trips locally.
-    contracts.DelegationManager.encode.disableDelegation({
-      delegation: signedDelegation,
-    });
+    // Forget the grant so it can never be redeemed again (off-chain teardown).
+    this.signed.delete(ref);
+    this.preSignedEdges.delete(
+      edgeKey(signedDelegation.delegator, signedDelegation.delegate),
+    );
+    this.chainByDelegate.delete(signedDelegation.delegate.toLowerCase());
 
-    const execution = await this.relay.executeMethod(
-      this.config.delegationMethodId,
-      { _delegation: toRelayStruct(signedDelegation) },
-      `revoke delegation ${ref}`,
+    console.log(
+      `[delegation] revoked off-chain ${signedDelegation.delegator} → ` +
+        `${signedDelegation.delegate} (ref ${ref.slice(0, 12)}…) — grant discarded`,
     );
 
     return {
       kind: "revocation",
-      status: "submitted",
+      // A REAL off-chain authority teardown — no relayed tx, so no hash
+      // (symmetric with off-chain creation). Not a stub → `mocked: false`.
+      status: "confirmed",
       hash: null,
-      relayerRef: execution.executionId,
       explorerUrl: null,
       mocked: false,
     };
@@ -345,30 +341,13 @@ export class RealDelegationAdapter
   }
 }
 
-/** A clearly-mocked tx receipt for an edge we cannot relay/sign server-side. */
+/** A clearly-mocked tx receipt for an edge we cannot sign/teardown server-side. */
 function mockedTx(kind: TxReceipt["kind"]): TxReceipt {
   return {
     kind,
     status: "confirmed",
     hash: null,
-    relayerRef: null,
     explorerUrl: null,
     mocked: true,
-  };
-}
-
-/** Flatten a signed delegation to the named-field struct 1Shot relays as params. */
-function toRelayStruct(d: SignedDelegation): Record<string, unknown> {
-  return {
-    delegate: d.delegate,
-    delegator: d.delegator,
-    authority: d.authority,
-    caveats: d.caveats.map((c) => ({
-      enforcer: c.enforcer,
-      terms: c.terms,
-      args: c.args,
-    })),
-    salt: d.salt.toString(),
-    signature: d.signature,
   };
 }

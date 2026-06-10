@@ -1,6 +1,5 @@
 /**
- * DelegationPort — the heart of AuthorityOS: ERC-7710 authority flow, relayed
- * gaslessly through 1Shot.
+ * DelegationPort — the heart of AuthorityOS: ERC-7710 authority flow.
  *
  *   - delegate    root/manager grants scoped authority to a child agent.
  *   - redelegate  an agent grants a SUBSET of its own authority to a sub-agent
@@ -8,8 +7,9 @@
  *   - revoke      tear a delegation down; the engine reclaims the unspent budget.
  *
  * Budget caps and scope are encoded as ERC-7710 caveats (not just app checks).
- * The real adapter (Day 3) signs the delegation and relays via 1Shot; the mock
- * returns a `mocked: true` receipt.
+ * The real adapter signs the delegation off-chain (EIP-712/ERC-1271) and revokes
+ * by discarding the signed grant off-chain; the mock returns a `mocked: true`
+ * receipt.
  */
 
 import type { Address, Caveat, Delegation, TokenAmount } from "@authorityos/shared";

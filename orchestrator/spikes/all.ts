@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import { dirname, resolve } from "node:path";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const spikes = ["delegation", "x402", "oneshot", "venice"] as const;
+const spikes = ["delegation", "x402", "venice"] as const;
 
 function run(name: string): Promise<boolean> {
   return new Promise((res) => {

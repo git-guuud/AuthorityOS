@@ -14,8 +14,7 @@ export function mockTxReceipt(kind: TxKind): TxReceipt {
   return {
     kind,
     status: "confirmed",
-    hash: null, // no real hash — real adapter fills this from 1Shot
-    relayerRef: null,
+    hash: null, // no real hash — the real adapter fills this on settlement
     explorerUrl: null,
     mocked: true,
   };

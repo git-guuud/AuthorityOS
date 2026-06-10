@@ -1,7 +1,7 @@
 /**
  * MOCK DelegationPort — fakes ERC-7710 delegate/redelegate/revoke without a
- * chain or 1Shot. Every receipt is `mocked: true`. The real adapter (Day 3)
- * signs ERC-7710 delegations and relays them through 1Shot.
+ * chain. Every receipt is `mocked: true`. The real adapter signs ERC-7710
+ * delegations off-chain (EIP-712/ERC-1271) and tears them down off-chain.
  */
 
 import { randomBytes } from "node:crypto";

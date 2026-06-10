@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 import {
   createPublicClient,
   http,
@@ -19,7 +19,6 @@ import {
 } from "@metamask/delegation-toolkit/utils";
 import { AgentKeystore } from "./keystore.js";
 import { RealDelegationAdapter, isRootDelegationSink } from "./delegation.js";
-import { OneShotRelayClient } from "./oneshot.js";
 import type { Delegation, SignedDelegationWire } from "@authorityos/shared";
 
 // Counterfactual SA derivation + EIP-712 signing are LOCAL (CREATE2 + the Hybrid
@@ -31,42 +30,9 @@ const USDC = "0x036CbD53842c5426634e7929541eC2318f3dCF7e" as Hex; // Base Sepoli
 const config = {
   chainId: baseSepolia.id,
   tokenAddress: USDC,
-  delegationMethodId: "method-abc",
 };
 
-/** A 1Shot relay whose fetch is faked — no network. */
-function fakeRelay(handler: (url: string, init: RequestInit) => Response) {
-  const calls: Array<{ url: string; init: RequestInit }> = [];
-  const fetchImpl = (async (url: string | URL, init?: RequestInit) => {
-    const u = url.toString();
-    calls.push({ url: u, init: init ?? {} });
-    return handler(u, init ?? {});
-  }) as unknown as typeof fetch;
-  const relay = new OneShotRelayClient({
-    apiKey: "k",
-    apiSecret: "s",
-    baseUrl: "https://api.1shotapi.test/v0",
-    fetchImpl,
-    sleep: async () => {}, // instant backoff under test
-  });
-  return { relay, calls };
-}
-
-const json = (body: unknown, status = 200) =>
-  new Response(JSON.stringify(body), {
-    status,
-    headers: { "Content-Type": "application/json" },
-  });
-
-/** Token endpoint then execute endpoint — the two POSTs a revoke makes. */
-function tokenThenExecute(executionId: string) {
-  return (url: string) =>
-    url.endsWith("/token")
-      ? json({ access_token: "jwt", expires_in: 3600 })
-      : json({ id: executionId });
-}
-
-/** A domain Delegation carrying the on-chain ref (what the engine persists). */
+/** A domain Delegation carrying the off-chain ref (what the engine persists). */
 function domainDelegation(ref: string | null): Delegation {
   return {
     id: "del_1",
@@ -89,8 +55,7 @@ describe("RealDelegationAdapter — off-chain creation", () => {
     const keystore = new AgentKeystore(client, "deleg-seed");
     const parent = await keystore.create();
     const child = await keystore.create();
-    const { relay } = fakeRelay(() => json({}));
-    const adapter = new RealDelegationAdapter(keystore, relay, config);
+    const adapter = new RealDelegationAdapter(keystore, config);
 
     const receipt = await adapter.delegate({
       missionId: "m1",
@@ -100,13 +65,12 @@ describe("RealDelegationAdapter — off-chain creation", () => {
       caveats: [{ type: "budget-cap", description: "cap", value: "50000000" }],
     });
 
-    // Real off-chain delegation: a genuine ref, no relayed tx (hash-less), not mocked.
+    // Real off-chain delegation: a genuine ref, no tx (hash-less), not mocked.
     expect(isHex(receipt.delegationRef as Hex)).toBe(true);
     expect(receipt.tx).toMatchObject({
       kind: "delegation",
       status: "confirmed",
       hash: null,
-      relayerRef: null,
       mocked: false,
     });
   });
@@ -115,8 +79,7 @@ describe("RealDelegationAdapter — off-chain creation", () => {
     const keystore = new AgentKeystore(client, "deleg-seed");
     const parent = await keystore.create();
     const child = await keystore.create();
-    const { relay } = fakeRelay(() => json({}));
-    const adapter = new RealDelegationAdapter(keystore, relay, config);
+    const adapter = new RealDelegationAdapter(keystore, config);
 
     const receipt = await adapter.redelegate({
       missionId: "m1",
@@ -132,8 +95,7 @@ describe("RealDelegationAdapter — off-chain creation", () => {
   it("MOCKS the edge when it does not control the delegator (the browser-signed root)", async () => {
     const keystore = new AgentKeystore(client, "deleg-seed");
     const child = await keystore.create();
-    const { relay } = fakeRelay(() => json({}));
-    const adapter = new RealDelegationAdapter(keystore, relay, config);
+    const adapter = new RealDelegationAdapter(keystore, config);
 
     const receipt = await adapter.delegate({
       missionId: "m1",
@@ -153,8 +115,7 @@ describe("RealDelegationAdapter — buildRedemption (x402 PaymentPort source)", 
     const keystore = new AgentKeystore(client, "deleg-seed");
     const parent = await keystore.create();
     const buyer = await keystore.create();
-    const { relay } = fakeRelay(() => json({}));
-    const adapter = new RealDelegationAdapter(keystore, relay, config);
+    const adapter = new RealDelegationAdapter(keystore, config);
 
     // The agent must hold a delegation before it can redeem one to pay.
     await adapter.delegate({
@@ -184,8 +145,7 @@ describe("RealDelegationAdapter — buildRedemption (x402 PaymentPort source)", 
 
   it("throws for a buyer that was never delegated to (nothing to redeem)", async () => {
     const keystore = new AgentKeystore(client, "deleg-seed");
-    const { relay } = fakeRelay(() => json({}));
-    const adapter = new RealDelegationAdapter(keystore, relay, config);
+    const adapter = new RealDelegationAdapter(keystore, config);
 
     await expect(
       adapter.buildRedemption({
@@ -200,8 +160,7 @@ describe("RealDelegationAdapter — buildRedemption (x402 PaymentPort source)", 
   it("redeems a browser-ingested root delegation by delegate address", async () => {
     const keystore = new AgentKeystore(client, "deleg-seed");
     const manager = await keystore.create();
-    const { relay } = fakeRelay(() => json({}));
-    const adapter = new RealDelegationAdapter(keystore, relay, config);
+    const adapter = new RealDelegationAdapter(keystore, config);
     const { wire } = await signedRootWire({ managerAddress: manager.address });
 
     adapter.ingestSignedRootDelegation(wire);
@@ -220,8 +179,7 @@ describe("RealDelegationAdapter — buildRedemption (x402 PaymentPort source)", 
     const manager = await keystore.create();
     const specialist = await keystore.create();
     const sub = await keystore.create();
-    const { relay } = fakeRelay(() => json({}));
-    const adapter = new RealDelegationAdapter(keystore, relay, config);
+    const adapter = new RealDelegationAdapter(keystore, config);
 
     // root → manager (browser-signed, ROOT_AUTHORITY), then two server-signed,
     // narrowing edges: manager → specialist → sub.
@@ -281,15 +239,13 @@ describe("RealDelegationAdapter — buildRedemption (x402 PaymentPort source)", 
   });
 });
 
-describe("RealDelegationAdapter — revoke (1Shot relay)", () => {
-  it("relays disableDelegation and returns a submitted receipt with the execution id", async () => {
+describe("RealDelegationAdapter — revoke (off-chain teardown)", () => {
+  it("tears down a held delegation off-chain: confirmed, not mocked, no hash", async () => {
     const keystore = new AgentKeystore(client, "deleg-seed");
     const parent = await keystore.create();
     const child = await keystore.create();
-    const { relay, calls } = fakeRelay(tokenThenExecute("exec-777"));
-    const adapter = new RealDelegationAdapter(keystore, relay, config);
+    const adapter = new RealDelegationAdapter(keystore, config);
 
-    // Sign first so the adapter retains the delegation under its ref.
     const created = await adapter.delegate({
       missionId: "m1",
       fromAddress: parent.address,
@@ -303,31 +259,28 @@ describe("RealDelegationAdapter — revoke (1Shot relay)", () => {
       delegation: domainDelegation(created.delegationRef),
     });
 
+    // A real off-chain authority teardown — no relayed tx, so no hash.
     expect(tx).toMatchObject({
       kind: "revocation",
-      status: "submitted",
+      status: "confirmed",
       hash: null,
-      relayerRef: "exec-777", // webhook correlates on this
       mocked: false,
     });
 
-    // It hit the configured method endpoint with the delegation struct as params.
-    const exec = calls.find((c) => c.url.includes("/transactions/"))!;
-    expect(exec.url).toBe(
-      "https://api.1shotapi.test/v0/transactions/method-abc/execute",
-    );
-    const sentBody = JSON.parse(exec.init.body as string);
-    expect(sentBody.params._delegation).toMatchObject({
-      delegator: parent.address,
-      delegate: child.address,
-    });
-    expect(sentBody.params._delegation.signature).toMatch(/^0x/);
+    // The grant is gone: the child can no longer redeem it to pay.
+    await expect(
+      adapter.buildRedemption({
+        buyerAddress: child.address,
+        amount: 1n,
+        asset: USDC,
+        payTo: "0x1111111111111111111111111111111111111111",
+      }),
+    ).rejects.toThrow(/no delegation held/i);
   });
 
-  it("MOCKS revocation for a delegation it never signed (no retained ref)", async () => {
+  it("MOCKS revocation for a delegation it never held (no retained ref)", async () => {
     const keystore = new AgentKeystore(client, "deleg-seed");
-    const { relay, calls } = fakeRelay(tokenThenExecute("exec-1"));
-    const adapter = new RealDelegationAdapter(keystore, relay, config);
+    const adapter = new RealDelegationAdapter(keystore, config);
 
     const tx = await adapter.revoke({
       missionId: "m1",
@@ -335,8 +288,6 @@ describe("RealDelegationAdapter — revoke (1Shot relay)", () => {
     });
     expect(tx.mocked).toBe(true);
     expect(tx.kind).toBe("revocation");
-    // No relay call made.
-    expect(calls.length).toBe(0);
   });
 });
 
@@ -386,8 +337,7 @@ describe("RealDelegationAdapter — Option A (browser-signed root delegation)", 
     const { wire, rootAddress } = await signedRootWire({
       managerAddress: manager.address,
     });
-    const { relay } = fakeRelay(() => json({}));
-    const adapter = new RealDelegationAdapter(keystore, relay, config);
+    const adapter = new RealDelegationAdapter(keystore, config);
 
     const { delegationRef } = adapter.ingestSignedRootDelegation(wire);
     expect(delegationRef).toBe(keccak256(wire.signature as Hex));
@@ -406,12 +356,11 @@ describe("RealDelegationAdapter — Option A (browser-signed root delegation)", 
     expect(receipt.tx).toMatchObject({ kind: "delegation", hash: null, mocked: false });
   });
 
-  it("revoke() relays disableDelegation for an ingested root delegation", async () => {
+  it("revoke() tears down an ingested root delegation off-chain", async () => {
     const keystore = new AgentKeystore(client, "deleg-seed");
     const manager = await keystore.create();
     const { wire } = await signedRootWire({ managerAddress: manager.address });
-    const { relay, calls } = fakeRelay(tokenThenExecute("exec-root"));
-    const adapter = new RealDelegationAdapter(keystore, relay, config);
+    const adapter = new RealDelegationAdapter(keystore, config);
 
     const { delegationRef } = adapter.ingestSignedRootDelegation(wire);
     const tx = await adapter.revoke({
@@ -419,150 +368,23 @@ describe("RealDelegationAdapter — Option A (browser-signed root delegation)", 
       delegation: domainDelegation(delegationRef),
     });
 
-    expect(tx).toMatchObject({ kind: "revocation", relayerRef: "exec-root", mocked: false });
-    const exec = calls.find((c) => c.url.includes("/transactions/"))!;
-    const sentBody = JSON.parse(exec.init.body as string);
-    expect(sentBody.params._delegation).toMatchObject({
-      delegator: wire.delegator,
-      delegate: wire.delegate,
-    });
+    expect(tx).toMatchObject({ kind: "revocation", status: "confirmed", mocked: false });
+    // The ingested root grant is discarded → no longer redeemable.
+    await expect(
+      adapter.buildRedemption({
+        buyerAddress: manager.address,
+        amount: 1n,
+        asset: USDC,
+        payTo: "0x1111111111111111111111111111111111111111",
+      }),
+    ).rejects.toThrow(/no delegation held/i);
   });
 
   it("isRootDelegationSink: the real adapter is a sink, a mock object is not", async () => {
     const keystore = new AgentKeystore(client, "deleg-seed");
-    const { relay } = fakeRelay(() => json({}));
-    const adapter = new RealDelegationAdapter(keystore, relay, config);
+    const adapter = new RealDelegationAdapter(keystore, config);
     expect(isRootDelegationSink(adapter)).toBe(true);
     expect(isRootDelegationSink({ delegate: () => {} })).toBe(false);
     expect(isRootDelegationSink(null)).toBe(false);
-  });
-});
-
-describe("OneShotRelayClient", () => {
-  beforeEach(() => vi.spyOn(console, "warn").mockImplementation(() => {}));
-  afterEach(() => vi.restoreAllMocks());
-
-  it("exchanges credentials for a bearer and reuses it across calls", async () => {
-    let tokenCalls = 0;
-    const fetchImpl = (async (url: string | URL) => {
-      const u = url.toString();
-      if (u.endsWith("/token")) {
-        tokenCalls++;
-        return json({ access_token: "jwt-1", expires_in: 3600 });
-      }
-      return json({ id: "exec-x" });
-    }) as unknown as typeof fetch;
-    const relay = new OneShotRelayClient({
-      apiKey: "k",
-      apiSecret: "s",
-      baseUrl: "https://api.1shotapi.test/v0",
-      fetchImpl,
-      sleep: async () => {},
-    });
-
-    await relay.executeMethod("m", { a: 1n });
-    await relay.executeMethod("m", { a: 2n });
-    expect(tokenCalls).toBe(1); // cached bearer
-
-    // bigint params serialize as decimal strings (uint-safe).
-    // (verified indirectly: no JSON.stringify throw on the bigint above)
-  });
-
-  it("throws a clear error on a non-2xx execute (after exhausting retries on 5xx)", async () => {
-    const fetchImpl = (async (url: string | URL) =>
-      url.toString().endsWith("/token")
-        ? json({ access_token: "jwt", expires_in: 3600 })
-        : new Response("nope", { status: 500 })) as unknown as typeof fetch;
-    const relay = new OneShotRelayClient({
-      apiKey: "k",
-      apiSecret: "s",
-      baseUrl: "https://api.1shotapi.test/v0",
-      fetchImpl,
-      sleep: async () => {},
-    });
-    await expect(relay.executeMethod("m", {})).rejects.toThrow(/HTTP 500/);
-  });
-
-  /** Count execute POSTs; token always succeeds. */
-  function countingFetch(executeHandler: (n: number) => Response) {
-    let executeCalls = 0;
-    const fetchImpl = (async (url: string | URL) => {
-      if (url.toString().endsWith("/token")) {
-        return json({ access_token: "jwt", expires_in: 3600 });
-      }
-      return executeHandler(++executeCalls);
-    }) as unknown as typeof fetch;
-    return { fetchImpl, executeCalls: () => executeCalls };
-  }
-
-  function relayWith(fetchImpl: typeof fetch, maxAttempts = 3) {
-    return new OneShotRelayClient({
-      apiKey: "k",
-      apiSecret: "s",
-      baseUrl: "https://api.1shotapi.test/v0",
-      fetchImpl,
-      sleep: async () => {},
-      maxAttempts,
-    });
-  }
-
-  it("retries a transient 5xx and succeeds on a later attempt", async () => {
-    const { fetchImpl, executeCalls } = countingFetch((n) =>
-      n < 3 ? new Response("busy", { status: 503 }) : json({ id: "exec-ok" }),
-    );
-    const exec = await relayWith(fetchImpl).executeMethod("m", {});
-    expect(exec.executionId).toBe("exec-ok");
-    expect(executeCalls()).toBe(3); // two 503s, then success
-  });
-
-  it("retries a thrown network error and succeeds on a later attempt", async () => {
-    const { fetchImpl, executeCalls } = countingFetch((n) => {
-      if (n < 2) throw new Error("ECONNRESET");
-      return json({ id: "exec-net" });
-    });
-    const exec = await relayWith(fetchImpl).executeMethod("m", {});
-    expect(exec.executionId).toBe("exec-net");
-    expect(executeCalls()).toBe(2);
-  });
-
-  it("does NOT retry a 4xx (permanent client error) — fails fast", async () => {
-    const { fetchImpl, executeCalls } = countingFetch(
-      () => new Response("bad params", { status: 400 }),
-    );
-    await expect(relayWith(fetchImpl).executeMethod("m", {})).rejects.toThrow(/HTTP 400/);
-    expect(executeCalls()).toBe(1); // no retry on 4xx
-  });
-
-  it("gives up after maxAttempts of transient failures", async () => {
-    const { fetchImpl, executeCalls } = countingFetch(
-      () => new Response("busy", { status: 502 }),
-    );
-    await expect(relayWith(fetchImpl, 3).executeMethod("m", {})).rejects.toThrow(/HTTP 502/);
-    expect(executeCalls()).toBe(3);
-  });
-
-  it("sends a stable Idempotency-Key, identical across retries and per-body", async () => {
-    const keys: string[] = [];
-    let n = 0;
-    const fetchImpl = (async (url: string | URL, init?: RequestInit) => {
-      if (url.toString().endsWith("/token")) {
-        return json({ access_token: "jwt", expires_in: 3600 });
-      }
-      const key = (init?.headers as Record<string, string> | undefined)?.["Idempotency-Key"];
-      keys.push(key ?? "<missing>");
-      n++;
-      // First call: one 503 then success → the retry must reuse the key.
-      return n < 2 ? new Response("busy", { status: 503 }) : json({ id: "ok" });
-    }) as unknown as typeof fetch;
-    const relay = relayWith(fetchImpl);
-
-    await relay.executeMethod("m", { a: 1n });
-    await relay.executeMethod("m", { a: 2n }); // different body → different key
-
-    // keys[0] and keys[1] are the retry of the same call → identical.
-    expect(keys[0]).toBe(keys[1]);
-    expect(keys[0]).toMatch(/^[0-9a-f]{64}$/); // sha256 hex
-    // keys[2] is a distinct logical call (different params) → different key.
-    expect(keys[2]).not.toBe(keys[0]);
   });
 });
