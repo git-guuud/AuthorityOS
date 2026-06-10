@@ -26,11 +26,13 @@ import type { Address, Delegation, RootGrantWire } from "@authorityos/shared";
 /** Records the agent upgrades a {@link buildRedemption} triggers (none on-chain). */
 class FakeSponsor implements UpgradeSponsor {
   upgraded: Address[] = [];
-  private hasCode = false;
-  async getCode(): Promise<Hex | undefined> {
-    // undefined until submit, then the 7702 designator — models propagation so
-    // the keystore's post-upgrade visibility poll resolves on the first check.
-    return this.hasCode
+  /** Per-address: an EOA only looks upgraded once IT has been submitted (so a
+   * multi-hop redemption upgrades every distinct intermediate, not just the first). */
+  private readonly hasCode = new Set<string>();
+  async getCode(address: Address): Promise<Hex | undefined> {
+    // undefined until this address is submitted, then the 7702 designator — models
+    // propagation so the keystore's post-upgrade visibility poll resolves at once.
+    return this.hasCode.has(address.toLowerCase())
       ? (`0xef0100${STATELESS_7702_IMPL.slice(2).toLowerCase()}` as Hex)
       : undefined;
   }
@@ -39,7 +41,7 @@ class FakeSponsor implements UpgradeSponsor {
   }
   async submitUpgrade(_authorization: unknown, authority: Address): Promise<Hex> {
     this.upgraded.push(authority);
-    this.hasCode = true;
+    this.hasCode.add(authority.toLowerCase());
     return "0xUPGRADE" as Hex;
   }
 }
@@ -170,37 +172,72 @@ describe("RealDelegationAdapter — off-chain creation", () => {
 });
 
 describe("RealDelegationAdapter — buildRedemption (x402 PaymentPort source)", () => {
-  it("encodes the buyer's inbound delegation as a permission context", async () => {
-    const keystore = new AgentKeystore(client, "deleg-seed");
-    const parent = await keystore.create();
-    const buyer = await keystore.create();
+  it("multi-hop: a specialist's redemption chains onto the 7715 root and roots at the user's EOA", async () => {
+    const keystore = new AgentKeystore(upgradedClient(), "deleg-seed");
+    const manager = await keystore.create();
+    const specialist = await keystore.create();
     const adapter = new RealDelegationAdapter(keystore, config);
+    const { wire, rootAddress } = rootGrantWire({ managerAddress: manager.address });
 
-    // The agent must hold a delegation before it can redeem one to pay.
+    // root EOA → Manager (ERC-7715); Manager → specialist (server-signed subset).
+    adapter.ingestSignedRootDelegation(wire);
     await adapter.delegate({
       missionId: "m1",
-      fromAddress: parent.address,
-      toAddress: buyer.address,
-      budgetCap: "50000000",
+      fromAddress: manager.address,
+      toAddress: specialist.address,
+      budgetCap: "20000000",
       caveats: [],
     });
 
     const redemption = await adapter.buildRedemption({
-      buyerAddress: buyer.address,
-      amount: 500000n,
+      buyerAddress: specialist.address,
+      amount: 500_000n,
       asset: USDC,
       payTo: PAYTO,
       network: NETWORK,
+      facilitatorAddresses: [FACILITATOR],
     });
 
-    // Real toolkit output: the DelegationManager + the delegator whose funds move,
-    // and a non-empty ABI-encoded permission context.
-    expect(redemption.delegationManager).toBe(
-      getSmartAccountsEnvironment(baseSepolia.id).DelegationManager,
+    // The redemption is a 3-hop chain (leaf → root): the specialist→facilitator
+    // sub-hop, the Manager→specialist grant, and the EOA→Manager 7715 root — one
+    // continuous authority path, NOT a chain that stops at the Manager (step 5).
+    const env = getSmartAccountsEnvironment(baseSepolia.id);
+    const chain = decodeDelegations(redemption.permissionContext);
+    expect(chain).toHaveLength(3);
+    const [subHop, mgrToSpec, rootLink] = chain as [
+      (typeof chain)[number],
+      (typeof chain)[number],
+      (typeof chain)[number],
+    ];
+
+    // The sub-hop is signed BY the specialist (the buyer) and chains onto its
+    // inbound Manager→specialist grant; its redeemer is the facilitator.
+    expect(subHop.delegator.toLowerCase()).toBe(specialist.address.toLowerCase());
+    expect(subHop.authority).toBe(hashDelegation(mgrToSpec));
+    expect(subHop.signature.length).toBeGreaterThan(2);
+    const redeemerCaveat = subHop.caveats.find(
+      (c) =>
+        c.enforcer.toLowerCase() ===
+        env.caveatEnforcers.RedeemerEnforcer!.toLowerCase(),
     );
-    expect(redemption.delegator.toLowerCase()).toBe(parent.address.toLowerCase());
-    expect(isHex(redemption.permissionContext)).toBe(true);
-    expect(redemption.permissionContext.length).toBeGreaterThan(2);
+    expect(redeemerCaveat).toBeDefined();
+    expect(redeemerCaveat!.terms.toLowerCase()).toContain(
+      FACILITATOR.slice(2).toLowerCase(),
+    );
+
+    // The Manager→specialist edge chains onto the EOA→Manager 7715 root
+    // (authority = hash(root)) — it is NOT a fresh ROOT_AUTHORITY grant.
+    expect(mgrToSpec.delegator.toLowerCase()).toBe(manager.address.toLowerCase());
+    expect(mgrToSpec.delegate.toLowerCase()).toBe(specialist.address.toLowerCase());
+    expect(mgrToSpec.authority).toBe(hashDelegation(rootLink));
+
+    // The root link is the ingested EOA → Manager grant (the chain's only root).
+    expect(rootLink.delegator.toLowerCase()).toBe(rootAddress.toLowerCase());
+    expect(rootLink.delegate.toLowerCase()).toBe(manager.address.toLowerCase());
+
+    // The delegator whose USDC moves is the user's EOA (root), not the Manager.
+    expect(redemption.delegator.toLowerCase()).toBe(rootAddress.toLowerCase());
+    expect(redemption.delegationManager).toBe(env.DelegationManager);
   });
 
   it("throws for a buyer that was never delegated to (nothing to redeem)", async () => {
@@ -298,20 +335,19 @@ describe("RealDelegationAdapter — buildRedemption (x402 PaymentPort source)", 
     ]);
   });
 
-  it("parent-chains SERVER-SIGNED edges among themselves (the 7715 root is the deferred multi-hop boundary)", async () => {
-    const keystore = new AgentKeystore(client, "deleg-seed");
+  it("multi-hop: builds one continuous chain to the EOA and upgrades EVERY intermediate agent EOA", async () => {
+    const sponsor = new FakeSponsor();
+    const keystore = new AgentKeystore(upgradedClient(), "deleg-seed", sponsor);
     const manager = await keystore.create();
     const specialist = await keystore.create();
     const sub = await keystore.create();
     const adapter = new RealDelegationAdapter(keystore, config);
 
-    // root → manager is an ERC-7715 permission whose context is OPAQUE (no
-    // toolkit Delegation struct), so the Manager has no toolkit chain to extend.
-    // The server-signed manager → specialist → sub edges therefore chain among
-    // themselves, rooting at the Manager (a fresh ROOT_AUTHORITY grant) rather
-    // than at the user's EOA. Tracing through the 7715 context to the EOA is the
-    // deferred multi-hop step (STATUS.md).
-    const { wire } = rootGrantWire({ managerAddress: manager.address });
+    // root EOA → Manager (ERC-7715, decoded + seeded at ingest) → specialist →
+    // sub. Every server-signed edge chains onto its delegator's inbound grant, so
+    // authority is one continuous path back to the user's EOA (step 5) — no longer
+    // a chain that dead-ends at the Manager.
+    const { wire, rootAddress } = rootGrantWire({ managerAddress: manager.address });
     adapter.ingestSignedRootDelegation(wire);
     await adapter.delegate({
       missionId: "m1",
@@ -334,30 +370,45 @@ describe("RealDelegationAdapter — buildRedemption (x402 PaymentPort source)", 
       asset: USDC,
       payTo: PAYTO,
       network: NETWORK,
+      facilitatorAddresses: [FACILITATOR],
     });
 
-    // The server-signed chain is leaf → root: specialist → sub, then manager →
-    // specialist (rooted at the Manager, NOT the EOA root grant).
+    // 4-hop chain (leaf → root): sub→facilitator sub-hop, specialist→sub,
+    // manager→specialist, EOA→manager.
     const chain = decodeDelegations(redemption.permissionContext);
-    expect(chain).toHaveLength(2);
-
-    const [leaf, rootLink] = chain as [
+    expect(chain).toHaveLength(4);
+    const [subHop, specToSub, mgrToSpec, rootLink] = chain as [
+      (typeof chain)[number],
+      (typeof chain)[number],
       (typeof chain)[number],
       (typeof chain)[number],
     ];
-    expect(leaf.delegate.toLowerCase()).toBe(sub.address.toLowerCase());
-    expect(leaf.delegator.toLowerCase()).toBe(specialist.address.toLowerCase());
-    expect(rootLink.delegate.toLowerCase()).toBe(specialist.address.toLowerCase());
-    expect(rootLink.delegator.toLowerCase()).toBe(manager.address.toLowerCase());
+    expect(subHop.delegator.toLowerCase()).toBe(sub.address.toLowerCase());
+    expect(specToSub.delegator.toLowerCase()).toBe(specialist.address.toLowerCase());
+    expect(mgrToSpec.delegator.toLowerCase()).toBe(manager.address.toLowerCase());
+    expect(rootLink.delegator.toLowerCase()).toBe(rootAddress.toLowerCase());
 
-    // The Manager edge is the chain's ROOT_AUTHORITY; the leaf chains to its
-    // parent (authority = hash(parent)) — the true-redelegation invariant holds
-    // for the server-signed portion.
+    // Each link chains to its parent (authority = hash(parent)); only the EOA →
+    // Manager 7715 root is a ROOT_AUTHORITY grant.
+    expect(subHop.authority).toBe(hashDelegation(specToSub));
+    expect(specToSub.authority).toBe(hashDelegation(mgrToSpec));
+    expect(mgrToSpec.authority).toBe(hashDelegation(rootLink));
     expect(rootLink.authority).toBe(ROOT_AUTHORITY);
-    expect(leaf.authority).toBe(hashDelegation(rootLink));
 
-    // The server-signed chain roots at the Manager SA (the deferred boundary).
-    expect(redemption.delegator.toLowerCase()).toBe(manager.address.toLowerCase());
+    // The redemption roots at the user's EOA whose USDC moves (not the Manager).
+    expect(redemption.delegator.toLowerCase()).toBe(rootAddress.toLowerCase());
+
+    // EVERY keystore-controlled signer whose hop the DelegationManager ERC-1271-
+    // validates at settle was upgraded on-chain first: the buyer (signs the
+    // sub-hop) + each intermediate delegator (Manager, specialist). The user's EOA
+    // root is upgraded by MetaMask via the 7715 grant, so it is NOT in the set.
+    const upgraded = sponsor.upgraded.map((a) => a.toLowerCase());
+    expect([...upgraded].sort()).toEqual(
+      [sub.address, specialist.address, manager.address]
+        .map((a) => a.toLowerCase())
+        .sort(),
+    );
+    expect(upgraded).not.toContain(rootAddress.toLowerCase());
   });
 });
 

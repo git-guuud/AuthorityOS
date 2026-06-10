@@ -52,6 +52,29 @@ describe("VeniceLLM (fake fetch — no network)", () => {
     ).rejects.toThrow(/Venice HTTP 402/);
   });
 
+  it("passes a per-request abort signal and gives up after a hung connection times out", async () => {
+    // A fetch that never resolves on its own — only the timeout abort ends it. We
+    // honor the injected signal so the call rejects instead of pinning the agent.
+    const fetchImpl = vi.fn(
+      (_url: string, init?: { signal?: AbortSignal }) =>
+        new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () =>
+            reject(new DOMException("aborted", "AbortError")),
+          );
+        }),
+    ) as unknown as typeof fetch;
+
+    const llm = new VeniceLLM({ ...OPTS, fetchImpl, timeoutMs: 5 });
+    await expect(
+      llm.complete({ system: "s", user: "u", schema: {}, schemaName: "org_plan" }),
+    ).rejects.toThrow(/Venice reasoning failed after retry/);
+
+    // A fresh signal per attempt: the retry loop ran twice, each with a signal.
+    const mock = fetchImpl as unknown as ReturnType<typeof vi.fn>;
+    expect(mock).toHaveBeenCalledTimes(2);
+    expect(mock.mock.calls[0]![1].signal).toBeInstanceOf(AbortSignal);
+  });
+
   it("requires VENICE_API_KEY and VENICE_MODEL", async () => {
     const fetchImpl = fakeFetch({});
     await expect(

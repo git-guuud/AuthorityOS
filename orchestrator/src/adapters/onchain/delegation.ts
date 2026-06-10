@@ -28,13 +28,15 @@
  *     hash-less (symmetric with off-chain creation), not a stub.
  *
  * Delegations are PARENT-CHAINED (the `spike:redelegation` shape). The first
- * edge — root → Manager — is a ROOT_AUTHORITY grant (signed in the browser,
- * Option A). Every edge after it chains to the delegator's own inbound
- * delegation: `createDelegation({ parentDelegation })` sets `authority =
- * hash(parent)`, so the grant is a genuine *subset* of authority the delegator
- * actually holds, not a fresh root grant minted out of thin air. We retain each
- * delegate's full chain (leaf → … → root) so a redemption can present the whole
- * authority path back to the root Smart Account whose USDC moves.
+ * edge — root EOA → Manager — is the browser-granted ERC-7715 permission
+ * (Option A). On ingest we DECODE that opaque context into its root→Manager
+ * delegation and seed the Manager's chain with it, so every server-signed edge
+ * after it chains to its delegator's own inbound delegation:
+ * `createDelegation({ parentDelegation })` sets `authority = hash(parent)`, a
+ * genuine *subset* of the authority the delegator actually holds. The result is
+ * one continuous authority path — root EOA → Manager → specialist → … — so a
+ * downstream agent's redemption traces all the way back to the user's EOA whose
+ * USDC moves, not just to the Manager (the step-5 multi-hop graph; STATUS.md).
  */
 
 import { keccak256, type Hex, type Address as ViemAddress } from "viem";
@@ -45,7 +47,10 @@ import {
   type Delegation as ToolkitDelegation,
 } from "@metamask/smart-accounts-kit";
 import { createx402DelegationProvider } from "@metamask/smart-accounts-kit/experimental";
-import { encodeDelegations } from "@metamask/smart-accounts-kit/utils";
+import {
+  decodeDelegations,
+  encodeDelegations,
+} from "@metamask/smart-accounts-kit/utils";
 import type { Address, RootGrantWire } from "@authorityos/shared";
 import type {
   DelegateParams,
@@ -178,6 +183,17 @@ export class RealDelegationAdapter
     this.rootGrantByEdge.set(edgeKey(wire.delegator, wire.delegate), grant);
     this.rootGrantByDelegate.set(wire.delegate.toLowerCase(), grant);
     this.rootGrantByRef.set(delegationRef, grant);
+    // Seed the Manager's authority chain with the DECODED 7715 root delegation so
+    // its server-signed children chain onto it (authority = hash(root)), rooting
+    // the whole multi-hop graph at the user's EOA rather than at the Manager. The
+    // context MetaMask returns is an ABI-encoded delegation array (leaf → root);
+    // for the root grant it is the single EOA → Manager link. `sign()` and
+    // `buildRedemption` then treat the 7715 root exactly like any other inbound
+    // delegation, generalizing the proven single-hop path to N hops (step 5).
+    this.chainByDelegate.set(
+      wire.delegate.toLowerCase(),
+      decodeDelegations(grant.permissionsContext),
+    );
     console.log(
       `[delegation] ingested ERC-7715 root permission ` +
         `${wire.delegator} → ${wire.delegate} (ref ${delegationRef.slice(0, 12)}…)`,
@@ -228,15 +244,13 @@ export class RealDelegationAdapter
     }
 
     // Parent-chaining (the `spike:redelegation` shape): if the delegator itself
-    // holds an inbound *toolkit* delegation, chain this grant onto it so its
-    // `authority` is `hash(parent)` — a genuine subset of the authority it was
-    // granted. NOTE: the root → Manager edge is now an ERC-7715 permission whose
-    // context is opaque (no toolkit `Delegation` struct), so the Manager has no
-    // entry here; a Manager → specialist edge therefore mints a fresh
-    // ROOT_AUTHORITY toolkit grant rather than chaining onto the 7715 root.
-    // Extending the chain *through* the 7715 context to the user's EOA is the
-    // deferred multi-hop step (STATUS.md) — for the single-hop proof the Manager
-    // is the buyer and redeems the 7715 grant directly (see `buildRedemption`).
+    // holds an inbound delegation, chain this grant onto it so its `authority` is
+    // `hash(parent)` — a genuine subset of the authority it was granted. The
+    // root EOA → Manager edge is an ERC-7715 permission, but `ingest` already
+    // decoded it into the Manager's chain, so a Manager → specialist edge chains
+    // straight onto the 7715 root (and a specialist → sub edge onto that, etc.).
+    // The whole graph therefore roots at the user's EOA, not at the Manager —
+    // this is what makes the multi-hop redemption reach real funds (step 5).
     const parentChain = this.chainByDelegate.get(params.fromAddress.toLowerCase());
     const parentDelegation = parentChain?.[0];
 
@@ -302,6 +316,9 @@ export class RealDelegationAdapter
       this.rootGrantByRef.delete(ref);
       this.rootGrantByEdge.delete(edgeKey(rootGrant.delegator, rootGrant.delegate));
       this.rootGrantByDelegate.delete(rootGrant.delegate.toLowerCase());
+      // Also drop the decoded root we seeded into the Manager's chain at ingest,
+      // so the grant can never again anchor a downstream redemption.
+      this.chainByDelegate.delete(rootGrant.delegate.toLowerCase());
       console.log(
         `[delegation] revoked off-chain ${rootGrant.delegator} → ` +
           `${rootGrant.delegate} (ERC-7715 ref ${ref.slice(0, 12)}…) — grant discarded`,
@@ -358,80 +375,128 @@ export class RealDelegationAdapter
    * USDC (myTasks.md); the encoding itself is real toolkit output.
    */
   async buildRedemption(ctx: RedemptionContext): Promise<DelegationRedemption> {
-    // Single-hop proof: the buyer is the Manager (the ERC-7715 grantee). The
-    // browser-granted root permission delegates root EOA → Manager, but the x402
-    // facilitator — not the Manager — is the account that submits the on-chain
-    // `redeemDelegations`. ERC-7710 requires the *leaf delegate* to be the
-    // redeemer, so we cannot hand the 7715 context over verbatim (the facilitator
-    // isn't its delegate → the redemption reverts; see STATUS session 4).
-    //
-    // Instead we chain a Manager → facilitator sub-hop onto the 7715 root, via the
-    // smart-accounts-kit `createx402DelegationProvider`: it mints an open
-    // delegation FROM the Manager (the 7715 grant's delegate), constrains its
-    // redeemer to the seller's advertised facilitator addresses, signs it as the
-    // Manager Smart Account, then `encodeDelegations([childHop, ...rootChain])` —
-    // so the facilitator becomes the leaf delegate while authority still traces
-    // back through the 7715 context to the user's EOA, whose USDC moves.
-    const rootGrant = this.rootGrantByDelegate.get(ctx.buyerAddress.toLowerCase());
+    const buyer = ctx.buyerAddress;
+
+    // The x402 facilitator — not the buyer agent — is the account that submits the
+    // on-chain `redeemDelegations`, but ERC-7710 requires the *leaf delegate* to be
+    // the redeemer. So a buyer can never hand its authority chain over verbatim
+    // (the facilitator isn't its delegate → the redemption reverts; STATUS s4).
+    // Instead we chain a fresh buyer → facilitator sub-hop onto that chain via the
+    // smart-accounts-kit `createx402DelegationProvider`: it mints an open delegation
+    // FROM the buyer, constrains its redeemer to the seller's facilitator addresses,
+    // signs it as the buyer's Smart Account, then
+    // `encodeDelegations([subHop, ...parentChain])` — so the facilitator becomes the
+    // leaf delegate while authority still traces back to the user's EOA whose USDC
+    // moves. The parent chain differs by buyer (the only branch below):
+
+    // (a) Manager-as-buyer (single-hop proof): the buyer IS the ERC-7715 grantee,
+    //     so the parent context is MetaMask's own encoded grant used verbatim (the
+    //     proven path). Only the Manager signs the sub-hop, so only it is upgraded.
+    const rootGrant = this.rootGrantByDelegate.get(buyer.toLowerCase());
     if (rootGrant) {
-      const managerAccount = this.keystore.get(rootGrant.delegate);
-      if (!managerAccount) {
-        throw new Error(
-          `[delegation] no Manager signer for ERC-7715 grantee ${rootGrant.delegate}; ` +
-            `cannot build the Manager→facilitator redeemer sub-hop`,
-        );
-      }
-      // The Manager signs the sub-hop, so the DelegationManager validates it via
-      // ERC-1271 at settle — which needs the Manager's EOA to carry the
-      // EIP-7702 DeleGator code. Put that upgrade on-chain (idempotent, via the
-      // keystore's gas sponsor) BEFORE we hand back the redemption, so it has
-      // landed by the time the facilitator submits `redeemDelegations`. A no-op
-      // without a sponsor — the live settle then reverts here until one is funded
-      // (myTasks.md); the offline encoding below is unaffected.
-      await this.keystore.ensureUpgraded(rootGrant.delegate);
-      const provider = createx402DelegationProvider({
-        account: managerAccount,
-        parentPermissionContext: rootGrant.permissionsContext,
-        // The facilitator submits the settle tx, so the sub-hop's redeemer MUST be
-        // constrained to one of the seller's facilitator addresses (Option A).
-        redeemers: {
-          requireRedeemers: true,
-          addresses: ctx.facilitatorAddresses ?? [],
-        },
-      });
-      const payload = await provider({
-        scheme: "exact",
-        network: ctx.network,
-        asset: ctx.asset,
-        amount: ctx.amount.toString(),
-        payTo: ctx.payTo,
-        maxTimeoutSeconds: 300,
-        extra: ctx.facilitatorAddresses
-          ? { facilitatorAddresses: ctx.facilitatorAddresses }
-          : undefined,
-      });
-      return {
-        delegationManager: payload.delegationManager,
-        permissionContext: payload.permissionContext,
-        delegator: payload.delegator,
-      };
+      return this.redeemViaFacilitatorSubHop(
+        buyer,
+        rootGrant.permissionsContext,
+        [buyer],
+        ctx,
+      );
     }
 
-    const chain = this.chainByDelegate.get(ctx.buyerAddress.toLowerCase());
+    // (b) Multi-hop: a downstream agent (specialist / sub-agent) is the buyer. Its
+    //     inbound chain was parent-chained onto the decoded 7715 root at `sign()`
+    //     time, so it already ends in the user's EOA grant. Encode that chain as
+    //     the parent context, then add the buyer → facilitator sub-hop. EVERY
+    //     keystore-controlled signer along the chain (each intermediate delegator,
+    //     plus the buyer, which signs the new sub-hop) has a hop the Delegation
+    //     manager ERC-1271-validates at settle, so each needs its EIP-7702 upgrade
+    //     on-chain first. The user's EOA root is already 7702-upgraded by MetaMask
+    //     via the 7715 grant, so the keystore doesn't control it and it's excluded.
+    const chain = this.chainByDelegate.get(buyer.toLowerCase());
     if (!chain || chain.length === 0) {
       throw new Error(
-        `[delegation] no delegation held for buyer ${ctx.buyerAddress}; ` +
+        `[delegation] no delegation held for buyer ${buyer}; ` +
           `cannot redeem an x402 payment (agent was never delegated to)`,
       );
     }
-    const permissionContext = encodeDelegations(chain);
-    // The last link is the ROOT_AUTHORITY grant; its delegator is the root Smart
-    // Account whose funds the redemption draws on.
-    const root = chain[chain.length - 1]!;
+    const upgradeTargets = [
+      buyer,
+      ...chain
+        .map((d) => d.delegator as Address)
+        .filter((delegator) => this.keystore.controls(delegator)),
+    ];
+    return this.redeemViaFacilitatorSubHop(
+      buyer,
+      encodeDelegations(chain),
+      upgradeTargets,
+      ctx,
+    );
+  }
+
+  /**
+   * Mint + sign a buyer → facilitator sub-hop onto `parentPermissionContext` (the
+   * buyer's full authority chain back to the user's EOA) and return the x402
+   * redemption payload. Generalizes the proven single-hop Manager branch to an
+   * N-hop chain: `createx402DelegationProvider` decodes the parent context, chains
+   * an open delegation from the buyer (authority = hash(parent leaf)), constrains
+   * its redeemer to the facilitator addresses, signs it as the buyer's Smart
+   * Account, and re-encodes `[subHop, ...parentChain]` — the facilitator is the
+   * leaf redeemer while `delegator` (whose USDC moves) stays the root of the chain.
+   *
+   * Every controlled signer in `upgradeTargets` has its EIP-7702 DeleGator upgrade
+   * put on-chain first (idempotent, via the keystore's gas sponsor) so its hop
+   * carries the contract code the DelegationManager's ERC-1271 check needs by the
+   * time the facilitator submits `redeemDelegations`. A no-op without a sponsor —
+   * the live settle then reverts at the un-upgraded hop until one is funded
+   * (myTasks.md); the offline encoding is unaffected.
+   */
+  private async redeemViaFacilitatorSubHop(
+    buyer: Address,
+    parentPermissionContext: Hex,
+    upgradeTargets: Address[],
+    ctx: RedemptionContext,
+  ): Promise<DelegationRedemption> {
+    const buyerAccount = this.keystore.get(buyer);
+    if (!buyerAccount) {
+      throw new Error(
+        `[delegation] no signer for buyer ${buyer}; ` +
+          `cannot build the buyer→facilitator redeemer sub-hop`,
+      );
+    }
+    // Dedupe case-insensitively while preserving order (buyer first, then each
+    // intermediate delegator leaf→root) so we submit at most one upgrade per EOA.
+    const seen = new Set<string>();
+    for (const addr of upgradeTargets) {
+      const key = addr.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      await this.keystore.ensureUpgraded(addr);
+    }
+
+    const provider = createx402DelegationProvider({
+      account: buyerAccount,
+      parentPermissionContext,
+      // The facilitator submits the settle tx, so the sub-hop's redeemer MUST be
+      // constrained to one of the seller's facilitator addresses (Option A).
+      redeemers: {
+        requireRedeemers: true,
+        addresses: ctx.facilitatorAddresses ?? [],
+      },
+    });
+    const payload = await provider({
+      scheme: "exact",
+      network: ctx.network,
+      asset: ctx.asset,
+      amount: ctx.amount.toString(),
+      payTo: ctx.payTo,
+      maxTimeoutSeconds: 300,
+      extra: ctx.facilitatorAddresses
+        ? { facilitatorAddresses: ctx.facilitatorAddresses }
+        : undefined,
+    });
     return {
-      delegationManager: this.environment.DelegationManager as Hex,
-      permissionContext,
-      delegator: root.delegator as Hex,
+      delegationManager: payload.delegationManager,
+      permissionContext: payload.permissionContext,
+      delegator: payload.delegator,
     };
   }
 }

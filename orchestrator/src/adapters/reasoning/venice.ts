@@ -30,6 +30,13 @@ export interface VeniceLLMOptions {
   model?: string;
   /** Injectable for tests; defaults to global fetch. */
   fetchImpl?: typeof fetch;
+  /**
+   * Per-request timeout (ms) before the call is aborted. A slow/hung Venice
+   * connection must NOT block an agent at "working" forever (it stalls the whole
+   * multi-agent graph, since `planAgentActions` is awaited inline). Default 30s,
+   * override via `VENICE_TIMEOUT_MS`. Each retry attempt gets a fresh window.
+   */
+  timeoutMs?: number;
 }
 
 export class VeniceLLM implements StructuredLLM {
@@ -41,6 +48,8 @@ export class VeniceLLM implements StructuredLLM {
       this.opts.baseUrl ?? process.env.VENICE_BASE_URL ?? "https://api.venice.ai/api/v1";
     const model = this.opts.model ?? process.env.VENICE_MODEL;
     const doFetch = this.opts.fetchImpl ?? fetch;
+    const timeoutMs =
+      this.opts.timeoutMs ?? (Number(process.env.VENICE_TIMEOUT_MS) || 30_000);
 
     if (!apiKey) throw new ReasoningError("VENICE_API_KEY is not set");
     if (!model) throw new ReasoningError("VENICE_MODEL is not set");
@@ -68,6 +77,9 @@ export class VeniceLLM implements StructuredLLM {
             "Content-Type": "application/json",
           },
           body,
+          // Fresh per attempt: abort a hung connection so a stalled Venice call
+          // can't pin an agent (and the whole org graph) at "working" forever.
+          signal: AbortSignal.timeout(timeoutMs),
         });
         const text = await res.text();
         if (!res.ok) {

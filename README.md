@@ -1,85 +1,279 @@
 # AuthorityOS
 
-**Temporary AI institutions powered by programmable authority.**
+**Temporary AI institutions powered by programmable, on-chain authority.**
 
-A user grants a budget from their MetaMask Smart Account; a Venice-driven Manager
-Agent designs an organization, spawning specialist agents via real **ERC-7710**
-delegations and buying capabilities through **x402** — all rendered as a
+A user grants a budget-capped spending mandate from their own MetaMask account. A
+Venice-driven Manager Agent designs a small organization, sub-delegating slices of
+that budget to specialist agents via real **ERC-7710** delegations. When an agent
+needs a paid capability it pays for it with **x402** — by _redeeming its delegation_,
+so the USDC moves from the user's account, bounded on-chain by every budget cap in
+the chain, and the agents themselves never hold a cent. The whole thing renders as a
 **live authority graph** that grows, spends, and dissolves.
 
-See [`design.md`](./design.md) for the full vision and [`TODO.md`](./TODO.md)
-for the 10-day build plan. Current state is in [`STATUS.md`](./STATUS.md).
+> **What this actually demonstrates.** The load-bearing idea is a single primitive:
+> _give software a capped, revocable, on-chain spending mandate, and it can pay for
+> services without ever custodying your funds — every spend provable and bounded by
+> the chain itself, not by trusting the agent's code._ The on-chain authority and
+> payment mechanics are **real**; the agents' "work product" (the data each paid API
+> returns) is **canned** — see [What's real vs. what's canned](#whats-real-vs-whats-canned).
+> This is a faithful proof of the authority/payment primitive, not a content engine.
+
+See [`design.md`](./design.md) for the original vision and [`STATUS.md`](./STATUS.md)
+for the detailed build log.
+
+---
+
+## Why each technology was used
+
+This project's whole point is the _authority model_, so the stack was chosen edge by
+edge to make one claim true: **a budget-capped delegation, redeemed on-chain, that an
+autonomous agent cannot exceed.** Here is the reasoning behind each choice.
+
+### MetaMask Smart Accounts — the account model that makes delegation possible
+
+A plain EOA can _author_ and ECDSA-sign a delegation off-chain, but redeeming a
+re-delegated authority calls `isValidSignature` (**ERC-1271**) on the delegator at
+settle — and an EOA has no contract code, so it reverts. Delegation chains therefore
+require accounts that are **smart contracts with a 1271 signer**. MetaMask Smart
+Accounts (via `@metamask/smart-accounts-kit`) give us exactly that, plus deterministic
+addresses so the demo replays identically every run.
+
+### ERC-7710 (Delegation Framework) — the authority primitive
+
+ERC-7710 is _the entire thesis_. It lets one account grant another a **scoped,
+caveat-constrained subset** of its authority — here, an ERC-20 (USDC) budget cap. Two
+properties make it the right tool:
+
+- **Creation, re-delegation, and revocation are all off-chain.** A delegation is an
+  EIP-712 message; granting authority is just signing it. No gas, no tx, no
+  broadcast — authority is _held_, not _posted_. The only on-chain action in the
+  entire system is the redemption that actually moves money.
+- **Parent-chaining composes.** `createDelegation({ parentDelegation })` sets
+  `authority = hash(parent)`, so a child grant is a provable _subset_ of authority the
+  delegator genuinely holds — not a fresh grant minted from thin air. A leaf agent's
+  redemption presents the whole chain `leaf → … → root`, and the DelegationManager
+  enforces _every_ cap along the way. A runaway agent physically cannot overspend the
+  root mandate.
+
+### ERC-7715 (Advanced Permissions) — the root edge the facilitator accepts
+
+The very first edge — the user's account → the Manager — can't be signed by our
+server (we don't hold the user's key), and it has a second constraint: the MetaMask
+x402 facilitator **only settles for accounts that are EIP-7702 smart accounts**, and
+it rejected our earlier counterfactual (ERC-4337/factory) Smart Account model. ERC-7715
+Advanced Permissions (`wallet_grantPermissions`) solves both at once: the dapp requests
+a budget-scoped permission, and **MetaMask upgrades the user's EOA in place to a 7702
+account and signs the grant** — returning the exact `{ permissionsContext,
+delegationManager }` shape our payment layer feeds the facilitator. One browser prompt,
+the right account model, no key custody. (Requires MetaMask Flask 13.9+.)
+
+### EIP-7702 — upgrading the orchestrator's agents in place
+
+The _intermediate_ agents (Manager, specialists) must also be valid 1271 signers when
+their hop is redeemed on-chain. Rather than deploy a contract per agent, we use the
+same account model the facilitator forces on the root: each agent is a deterministic
+EOA the orchestrator controls, **upgraded in place via an EIP-7702 type-4 authorization**
+to the `EIP7702StatelessDeleGator` implementation. The agent signs its own
+authorization; a separate funded **gas sponsor** submits the tx — so agent keys stay
+fund-free (the user's money never leaves the delegation chain). Crucially, this upgrade
+is only needed for a hop that is actually _redeemed_; granting/re-delegating authority
+stays off-chain (EIP-712 needs no code), so the off-chain-authority thesis holds intact.
+
+### x402 — pay-per-call settlement, and the one on-chain action
+
+Capabilities are sold behind real HTTP-402 paywalls (`@metamask/x402` +
+`@x402/core`). x402 was chosen because it is the moment the authority becomes _money_:
+the buyer doesn't pay from its own balance — it presents the **ERC-7710 redemption**,
+and MetaMask's hosted **facilitator** submits `redeemDelegations`, pulling USDC from the
+user's account bounded by the on-chain caps. So x402 settles the _only_ on-chain action
+in the system, and it does so over the exact permission context ERC-7715/7710 produce.
+The seller side (`services/capabilities`) is itself a real, shippable thing: any
+endpoint, gated, paid per request in USDC, no accounts or invoices.
+
+### Venice AI — the reasoning brain (sponsor track)
+
+The Manager and each agent _reason_ about how to decompose a goal: how many
+specialists, what budget each gets, what to buy. Venice (OpenAI-compatible, with
+`response_format: json_schema`) drives this through **strict JSON schemas** so the LLM's
+output maps deterministically onto engine actions (`plan-org`, `buy-capability`,
+`spawn-subagent`, `report-done`) — nothing is hard-coded, but nothing is free-form
+either. The budget _math_ is done in our code (the LLM returns fractional shares;
+exact `TokenAmount`s are computed with bigint, no float drift), so the model never
+controls real money directly. The LLM is the only paid line item, billed off-chain to
+the Venice account; the on-chain USDC demo stays free on Base Sepolia.
+
+### Why `smart-accounts-kit`, not `delegation-toolkit`
+
+`@metamask/delegation-toolkit@0.13` is frozen and emits the _old_ ERC-7715 wire schema,
+which current Flask rejects. The toolkit was renamed to `@metamask/smart-accounts-kit`
+(1.6.0), which emits the schema Flask wants _and_ ships `createx402DelegationProvider`
+— the helper that mints the buyer→facilitator redeemer sub-hop. Both `web` and
+`orchestrator` are on it; viem is pinned to one version tree-wide so signed delegations
+and accounts pass between wagmi, the kit, and our code without type-identity breaks.
+
+### Why 1Shot was evaluated and dropped
+
+A relayer like 1Shot only helps if there's an on-chain tx to relay from a third party.
+But ERC-7710 makes creation/re-delegation/revocation all off-chain, and the _one_
+on-chain action — the redemption — is already settled by the x402 facilitator.
+Revocation (`disableDelegation`) is delegator-gated, so a relayer's call would revert.
+Net: no honest, load-bearing role. Revocation is now an off-chain teardown (discard the
+signed grant so it can never be redeemed). See `STATUS.md` for the full decision record.
+
+---
+
+## How a mission flows, end to end
+
+```
+1. GRANT     Browser: user requests an ERC-7715 permission → MetaMask upgrades the
+             EOA to 7702 and signs a budget-capped grant (user's account → Manager).
+2. INGEST    Orchestrator stores the opaque permission context; that root edge is REAL.
+3. PLAN      Venice designs the org: a summary + 1–3 specialists (role, objective,
+             budget share). The Manager holds the full budget; specialists get subsets.
+4. DELEGATE  Each Manager→specialist edge is signed off-chain (ERC-7710), parent-chained
+             onto the decoded 7715 root → one continuous authority path to the user's EOA.
+5. BUY       An agent hits an x402 paywall. It redeems its delegation chain: the adapter
+             upgrades every intermediate agent EOA (EIP-7702), mints a buyer→facilitator
+             sub-hop, and hands the chain to the facilitator, which settles redeemDelegations.
+             USDC moves from the user's EOA → the seller's payTo, capped at every hop.
+6. DISSOLVE  Every delegation is torn down (off-chain); agents fade. The institution
+             existed only for the mission.
+```
+
+Every step emits an `AuthorityEvent` over SSE; the web app folds them into the live
+authority graph and a timeline. A real settle surfaces as a clickable **BaseScan link**
+on the paying node; anything still mocked shows a clear "mocked" badge.
+
+---
 
 ## Architecture
 
 ```
-┌──────────────┐    SSE events     ┌──────────────────┐
-│   web/       │ ◀──────────────── │  orchestrator/   │
-│  Next.js     │                   │  Express + agent │
-│  wagmi       │ ── POST /missions ▶│  loop + EventBus │
-│  React Flow  │                   │  (authoritative) │
-└──────┬───────┘                   └────────┬─────────┘
-       │ MetaMask Smart Account              │ Venice · ERC-7710 · x402
-       ▼                                     ▼
-   root authority                     on-chain authority graph
+┌──────────────┐    SSE /events    ┌──────────────────────┐
+│   web/       │ ◀──────────────── │  orchestrator/       │
+│  Next.js     │                   │  Express · agent loop │
+│  wagmi       │ ── POST /missions ▶│  EventBus (authority) │
+│  React Flow  │                   │  ports: reasoning ·   │
+└──────┬───────┘                   │  identity · delegation│
+       │ ERC-7715 grant            │  · payment            │
+       │ (MetaMask 7702 upgrade)   └─────┬─────────────┬────┘
+       ▼                                 │ Venice      │ x402 redeem
+   user's EOA  ◀─────── USDC ───────┐    ▼             ▼
+   (root authority)                 │  reasoning   ┌─────────────────────┐
+                                    │              │ services/capabilities│
+   MetaMask x402 facilitator ───────┘              │ Express · @x402 seller│
+   (settles redeemDelegations)                     │ real HTTP-402 paywalls│
+                                                    └─────────────────────┘
 ```
 
-- **`shared/`** — canonical domain model + `AuthorityEvent` protocol (TS, no deps).
-- **`orchestrator/`** — authoritative state, event bus, SSE stream, agent loop.
-  Each port (reasoning / identity / delegation / payment) is mock by default and
-  real via its `*_PROVIDER=real` env flag.
-- **`web/`** — the product surface: connect wallet, launch mission, watch the
-  authority graph evolve live.
+- **`shared/`** — canonical domain model + the `AuthorityEvent` protocol (TS, no deps).
+- **`orchestrator/`** — authoritative state, event bus, SSE stream, the agent loop, and
+  four swappable **ports** (reasoning / identity / delegation / payment), each mock by
+  default and real behind its `*_PROVIDER=real` flag.
+- **`services/capabilities/`** — the real x402 seller: two capabilities gated behind
+  genuine HTTP-402 paywalls priced in USDC on Base Sepolia.
+- **`web/`** — connect wallet, request the ERC-7715 grant, launch a mission, and watch
+  the authority graph form, spend, and dissolve in real time.
+
+---
 
 ## Quick start
 
 ```bash
 pnpm install
-
-# terminal 1 — orchestrator (http://localhost:4000)
-pnpm dev:orchestrator
-
-# terminal 2 — web (http://localhost:3000)
-pnpm dev:web
 ```
 
-Then open http://localhost:3000, connect MetaMask, and launch a mission to watch
-the (currently mocked) authority graph form.
+### Mock mode (no wallet, no funds — see the graph form)
 
-Checks:
+```bash
+pnpm dev:orchestrator   # http://localhost:4000
+pnpm dev:web            # http://localhost:3000
+```
+
+Open http://localhost:3000, launch a mission, and watch the (mocked) authority graph.
+Every port is mock by default, so this runs with zero secrets.
+
+### Real mode (live ERC-7710 + x402 on Base Sepolia)
+
+Run the x402 seller too, and flip the providers on:
+
+```bash
+# terminal 3 — the real x402 seller (http://localhost:4402)
+pnpm --filter @authorityos/capabilities dev
+```
+
+```bash
+# orchestrator/.env — real adapters
+REASONING_PROVIDER=venice      # real LLM planning (needs VENICE_API_KEY + VENICE_MODEL)
+DELEGATION_PROVIDER=real       # real ERC-7710 off-chain signing + chaining
+PAYMENT_PROVIDER=real          # real x402 buyer (redeems delegations)
+GAS_SPONSOR_KEY=0x...          # funded Base Sepolia EOA that pays 7702 upgrade gas
+RPC_URL=https://...            # a private RPC — public round-robin lags just-mined 7702 code
+```
+
+The simplest live path is the **single-hop proof**, which collapses a mission to
+`root → Manager → one x402 buy → dissolve` (the Manager is the buyer), isolating the
+on-chain settle:
+
+```bash
+SINGLE_HOP_PROOF=1 pnpm dev:orchestrator
+```
+
+> **Human prerequisites** (tracked in [`myTasks.md`](./myTasks.md)): MetaMask **Flask
+> 13.9+**, USDC funded on the **user's EOA**, a funded `GAS_SPONSOR_KEY` (Base Sepolia
+> ETH only), and a stable `RPC_URL`. These are environment/funding steps, not code.
+
+### Checks
 
 ```bash
 pnpm typecheck   # all packages
-pnpm test        # shared + orchestrator unit tests
+pnpm test        # shared 2 · capabilities 7 · orchestrator 89 · web 35
+pnpm build       # tsc across the workspace
 ```
 
-## Configuration
+---
 
-Copy the example env files and fill them in — most values are **human-provided**
-secrets tracked in [`myTasks.md`](./myTasks.md):
+## Provider flags
 
-```bash
-cp .env.example .env
-cp orchestrator/.env.example orchestrator/.env
-cp web/.env.local.example web/.env.local
-```
+Each port is independently swappable mock ↔ real. Real delegation implies real identity
+(they share one keystore).
 
-## Status of sponsor integrations
+| Port / surface       | Tech                                   | `*_PROVIDER` flag        |
+| -------------------- | -------------------------------------- | ------------------------ |
+| Reasoning / planning | Venice AI (structured outputs)         | `REASONING_PROVIDER=venice` |
+| Identity             | MetaMask Smart Accounts (7702, keystore) | `IDENTITY_PROVIDER=real` (forced by delegation) |
+| Delegation graph     | ERC-7710 via `@metamask/smart-accounts-kit` | `DELEGATION_PROVIDER=real` |
+| Capability purchases | x402 (`@metamask/x402` + `@x402/core`) | `PAYMENT_PROVIDER=real`  |
+| Single-hop settle    | Manager-as-buyer redemption proof      | `SINGLE_HOP_PROOF=1`     |
 
-Each port is independently swappable mock ↔ real via env flags
-(`*_PROVIDER=real`); the real adapters are built and unit-proven. Live
-fund-movement is the only remaining gap (needs testnet USDC in the root SA).
+---
 
-| Capability           | Tech                          | State                                  |
-| -------------------- | ----------------------------- | -------------------------------------- |
-| Root authority       | MetaMask Smart Account        | counterfactual SA + browser root-delegation signing ✅ |
-| Delegation graph     | ERC-7710 (Delegation Toolkit) | real off-chain sign + parent-chaining ✅ (`DELEGATION_PROVIDER=real`) |
-| Reasoning / planning | Venice AI                     | real LLM ✅ (`REASONING_PROVIDER=venice`) |
-| Capability purchases | x402                          | real seller + buyer ✅; live settle pending USDC funding |
+## Current state
 
-> **1Shot was evaluated and dropped (2026-06-10).** ERC-7710 makes delegation
-> creation, redelegation, and revocation all off-chain, and the one on-chain
-> action — the redemption that moves USDC — is settled by the x402 facilitator,
-> leaving 1Shot no load-bearing role. See `STATUS.md` for the decision record.
+- ✅ **Single-hop live x402 settle is green** — browser ERC-7715 grant → orchestrator →
+  Manager buys the seller's paywalled capability → EIP-7702 upgrade + Manager→facilitator
+  sub-hop → facilitator settles `redeemDelegations`, moving real USDC on Base Sepolia
+  (block-explorer-verifiable). The thesis, proven on-chain.
+- ✅ **Multi-hop agent graph settles live too** — a Venice-planned specialist's
+  redemption chains onto the decoded 7715 root (rooted at the user's EOA), adds a
+  leaf→facilitator sub-hop, and upgrades every intermediate agent EOA before its hop is
+  redeemed. The full org graph — not just the Manager — now moves real USDC on-chain,
+  block-explorer-verifiable. Both the single-hop proof and the multi-agent flow are
+  proven end to end.
 
-Anything still mocked is flagged in code and in `STATUS.md`.
+## What's real vs. what's canned
+
+Per the project's discipline, the line is drawn explicitly:
+
+- **Real:** the ERC-7715 root grant, ERC-7710 delegation/re-delegation signatures and
+  parent-chaining, the off-chain revocation teardown, the EIP-7702 agent upgrades, the
+  x402 402-challenge + redemption transport, and the facilitator-settled on-chain USDC
+  transfer. Venice planning is a real LLM call.
+- **Canned:** the capability _work product_ — the JSON each paid endpoint returns
+  (`services/capabilities/src/canned.ts`) is fixed-but-plausible, and the agents'
+  `report-done` summaries aren't surfaced. The demo's value is the _authority and payment
+  mechanics_, not the data the agents nominally fetch.
+- **Mocked (default):** every port runs against a deterministic stub until you set its
+  `*_PROVIDER=real`. Mocked transactions render a visible "mocked" badge in the UI.
+
+Anything still mocked is flagged in code and in [`STATUS.md`](./STATUS.md).
