@@ -6,6 +6,8 @@
  */
 
 export { AgentKeystore } from "./keystore.js";
+export type { UpgradeSponsor, UpgradeResult } from "./keystore.js";
+export { ViemUpgradeSponsor } from "./sponsor.js";
 export { RealIdentityAdapter } from "./identity.js";
 export { RealDelegationAdapter, isRootDelegationSink } from "./delegation.js";
 export type { RealDelegationConfig, RootDelegationSink } from "./delegation.js";

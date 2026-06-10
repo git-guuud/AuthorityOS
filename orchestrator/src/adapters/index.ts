@@ -34,7 +34,7 @@
  * reasoning-provider-plan, payment-model-option-a.
  */
 
-import { createPublicClient, http, type PublicClient } from "viem";
+import { createPublicClient, http, type Hex, type PublicClient } from "viem";
 import { baseSepolia } from "viem/chains";
 import type { Address } from "@authorityos/shared";
 import type { Ports } from "../ports/index.js";
@@ -45,6 +45,7 @@ import {
   RealDelegationAdapter,
   RealIdentityAdapter,
   RealPaymentAdapter,
+  ViemUpgradeSponsor,
 } from "./onchain/index.js";
 
 // Re-export so the HTTP layer can feature-detect a real (Option A) DelegationPort.
@@ -81,9 +82,25 @@ export function createPorts(): Ports {
       chain: baseSepolia,
       transport: http(process.env.RPC_URL),
     }) as PublicClient;
-    const keystore = new AgentKeystore(client);
+    // Optional gas sponsor for the agents' EIP-7702 upgrades (a funded EOA that
+    // pays the type-4 tx gas so agent keys stay fund-free — Option A). Built only
+    // when GAS_SPONSOR_KEY is set; without it the keystore's `ensureUpgraded` is a
+    // warned no-op and a LIVE x402 settle is blocked on funding (myTasks.md).
+    const sponsorKey = process.env.GAS_SPONSOR_KEY;
+    const sponsor = sponsorKey
+      ? new ViemUpgradeSponsor(sponsorKey as Hex, baseSepolia, client, process.env.RPC_URL)
+      : undefined;
+    const keystore = new AgentKeystore(client, undefined, sponsor);
+    if (sponsor) {
+      console.log(`[adapters] 7702 gas sponsor: ${sponsor.address} (pays upgrade gas)`);
+    } else {
+      console.log(
+        "[adapters] 7702 gas sponsor: NONE (set GAS_SPONSOR_KEY) — agent upgrades skipped; " +
+          "a live x402 settle reverts until funded (myTasks.md)",
+      );
+    }
     ports.identity = new RealIdentityAdapter(keystore);
-    console.log("[adapters] identity: REAL (counterfactual MetaMask Smart Accounts)");
+    console.log("[adapters] identity: REAL (EIP-7702 MetaMask Smart Accounts)");
 
     const chainId = Number(process.env.CHAIN_ID ?? 84532);
     if (needDelegation) {

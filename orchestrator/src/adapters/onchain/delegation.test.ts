@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   createPublicClient,
+  custom,
   http,
   isHex,
   keccak256,
@@ -18,14 +19,60 @@ import {
   encodeDelegations,
   hashDelegation,
 } from "@metamask/smart-accounts-kit/utils";
-import { AgentKeystore } from "./keystore.js";
+import { AgentKeystore, type UpgradeSponsor } from "./keystore.js";
 import { RealDelegationAdapter, isRootDelegationSink } from "./delegation.js";
-import type { Delegation, RootGrantWire } from "@authorityos/shared";
+import type { Address, Delegation, RootGrantWire } from "@authorityos/shared";
 
-// Counterfactual SA derivation + EIP-712 signing are LOCAL (CREATE2 + the Hybrid
-// owner signature), so these need no live RPC — the client just carries the
-// chain/transport `toMetaMaskSmartAccount` expects.
+/** Records the agent upgrades a {@link buildRedemption} triggers (none on-chain). */
+class FakeSponsor implements UpgradeSponsor {
+  upgraded: Address[] = [];
+  async getCode(): Promise<Hex | undefined> {
+    return undefined; // never upgraded → ensureUpgraded will submit
+  }
+  async getNonce(): Promise<number> {
+    return 0;
+  }
+  async submitUpgrade(_authorization: unknown, authority: Address): Promise<Hex> {
+    this.upgraded.push(authority);
+    return "0xUPGRADE" as Hex;
+  }
+}
+
+// 7702 account derivation + EIP-712 delegation signing are LOCAL, so these need
+// no live RPC — the client just carries the chain/transport
+// `toMetaMaskSmartAccount` expects.
 const client = createPublicClient({ chain: baseSepolia, transport: http() }) as PublicClient;
+
+const STATELESS_7702_IMPL = getSmartAccountsEnvironment(baseSepolia.id)
+  .implementations.EIP7702StatelessDeleGatorImpl as Hex;
+
+/**
+ * A public client that reports every account as an *upgraded* EIP-7702 DeleGator
+ * (eth_getCode → the 7702 delegation designator). The x402 provider signs the
+ * sub-hop via the smart-account `signTypedData`, which ERC-6492-wraps an account
+ * it sees as undeployed — wrong for a 7702 account (it has no factory). In the
+ * live flow `ensureUpgraded` puts the upgrade on-chain first, so the account looks
+ * deployed and viem returns a plain ECDSA signature; this canned client models
+ * that post-upgrade state offline (no network).
+ */
+const upgradedClient = () =>
+  createPublicClient({
+    chain: baseSepolia,
+    transport: custom({
+      async request({ method }) {
+        switch (method) {
+          case "eth_chainId":
+            return `0x${baseSepolia.id.toString(16)}`;
+          case "eth_getCode":
+            return `0xef0100${STATELESS_7702_IMPL.slice(2).toLowerCase()}`;
+          case "eth_getTransactionCount":
+            return "0x0";
+          default:
+            throw new Error(`unexpected RPC ${method} in an offline test`);
+        }
+      },
+    }),
+  }) as PublicClient;
 const USDC = "0x036CbD53842c5426634e7929541eC2318f3dCF7e" as Hex; // Base Sepolia
 const NETWORK = "eip155:84532";
 const PAYTO = "0x1111111111111111111111111111111111111111" as Hex;
@@ -166,7 +213,7 @@ describe("RealDelegationAdapter — buildRedemption (x402 PaymentPort source)", 
   });
 
   it("chains a Manager→facilitator sub-hop onto the ingested ERC-7715 root grant (single-hop)", async () => {
-    const keystore = new AgentKeystore(client, "deleg-seed");
+    const keystore = new AgentKeystore(upgradedClient(), "deleg-seed");
     const manager = await keystore.create();
     const adapter = new RealDelegationAdapter(keystore, config);
     const { wire, rootAddress } = rootGrantWire({ managerAddress: manager.address });
@@ -219,6 +266,30 @@ describe("RealDelegationAdapter — buildRedemption (x402 PaymentPort source)", 
     // DelegationManager is the canonical one the facilitator settles against.
     expect(redemption.delegator.toLowerCase()).toBe(rootAddress.toLowerCase());
     expect(redemption.delegationManager).toBe(env.DelegationManager);
+  });
+
+  it("upgrades the Manager's EOA on-chain (EIP-7702) before building the sub-hop", async () => {
+    const sponsor = new FakeSponsor();
+    const keystore = new AgentKeystore(upgradedClient(), "deleg-seed", sponsor);
+    const manager = await keystore.create();
+    const adapter = new RealDelegationAdapter(keystore, config);
+    const { wire } = rootGrantWire({ managerAddress: manager.address });
+
+    adapter.ingestSignedRootDelegation(wire);
+    await adapter.buildRedemption({
+      buyerAddress: manager.address,
+      amount: 500_000n,
+      asset: USDC,
+      payTo: PAYTO,
+      network: NETWORK,
+      facilitatorAddresses: [FACILITATOR],
+    });
+
+    // The Manager signs the sub-hop, so it must carry 7702 code at settle for the
+    // DelegationManager's ERC-1271 check — buildRedemption ensures that upgrade.
+    expect(sponsor.upgraded.map((a) => a.toLowerCase())).toEqual([
+      manager.address.toLowerCase(),
+    ]);
   });
 
   it("parent-chains SERVER-SIGNED edges among themselves (the 7715 root is the deferred multi-hop boundary)", async () => {

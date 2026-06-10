@@ -381,6 +381,14 @@ export class RealDelegationAdapter
             `cannot build the Manager→facilitator redeemer sub-hop`,
         );
       }
+      // The Manager signs the sub-hop, so the DelegationManager validates it via
+      // ERC-1271 at settle — which needs the Manager's EOA to carry the
+      // EIP-7702 DeleGator code. Put that upgrade on-chain (idempotent, via the
+      // keystore's gas sponsor) BEFORE we hand back the redemption, so it has
+      // landed by the time the facilitator submits `redeemDelegations`. A no-op
+      // without a sponsor — the live settle then reverts here until one is funded
+      // (myTasks.md); the offline encoding below is unaffected.
+      await this.keystore.ensureUpgraded(rootGrant.delegate);
       const provider = createx402DelegationProvider({
         account: managerAccount,
         parentPermissionContext: rootGrant.permissionsContext,
