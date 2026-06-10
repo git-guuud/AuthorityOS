@@ -2,7 +2,7 @@ import type {
   AuthorityEvent,
   Mission,
   MissionSnapshot,
-  SignedDelegationWire,
+  RootGrantWire,
 } from "@authorityos/shared";
 
 export const ORCHESTRATOR_URL =
@@ -75,12 +75,13 @@ export async function createMission(
 }
 
 /**
- * Post the browser-signed ROOT → Manager delegation (Option A, phase 2). The
- * orchestrator ingests it (making that edge a real grant) and starts the engine.
+ * Post the browser-granted ROOT → Manager permission (Option A, phase 2 — an
+ * ERC-7715 permission context). The orchestrator ingests it (making that edge a
+ * real grant) and starts the engine.
  */
 export async function postRootDelegation(
   missionId: string,
-  wire: SignedDelegationWire,
+  wire: RootGrantWire,
 ): Promise<{ ok: boolean; delegationRef: string }> {
   const res = await fetch(
     `${ORCHESTRATOR_URL}/missions/${missionId}/root-delegation`,

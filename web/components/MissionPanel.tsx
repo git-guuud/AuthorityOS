@@ -1,8 +1,8 @@
 "use client";
 
 import { useState } from "react";
-import { useAccount, usePublicClient, useWalletClient } from "wagmi";
-import type { PublicClient } from "viem";
+import { useAccount, useWalletClient } from "wagmi";
+import type { Account, Chain, Transport, WalletClient } from "viem";
 import type { Address, Mission } from "@authorityos/shared";
 import {
   createMission,
@@ -10,10 +10,7 @@ import {
   postRootDelegation,
   usdcToSmallestUnit,
 } from "@/lib/orchestrator";
-import {
-  buildUserRootSmartAccount,
-  signRootDelegation,
-} from "@/lib/rootDelegation";
+import { requestRootGrant } from "@/lib/rootDelegation";
 import { DEMO_MISSION } from "@/lib/demoMission";
 
 const STATUS_LABEL: Record<Mission["status"], string> = {
@@ -44,7 +41,6 @@ export function MissionPanel({
 }) {
   const { address, isConnected } = useAccount();
   const { data: walletClient } = useWalletClient();
-  const publicClient = usePublicClient();
   const [goal, setGoal] = useState<string>(DEMO_MISSION.goal);
   const [budgetUsdc, setBudgetUsdc] = useState<string>(DEMO_MISSION.budgetUsdc);
   const [submitting, setSubmitting] = useState(false);
@@ -60,36 +56,28 @@ export function MissionPanel({
       const config = await fetchOrchestratorConfig();
 
       // Option A: when the orchestrator runs a real DelegationPort, the ROOT →
-      // Manager edge must be signed by the user's Smart Account in the browser.
-      // Otherwise (mock) we keep the one-call path with the plain EOA as root.
-      let rootAccountAddress: string = address;
-      let rootSA: Awaited<
-        ReturnType<typeof buildUserRootSmartAccount>
-      > | null = null;
-      if (config.rootDelegationRequired) {
-        if (!walletClient || !publicClient) {
-          throw new Error("Wallet not ready to sign the root delegation");
-        }
-        setPhase("Preparing your Smart Account…");
-        rootSA = await buildUserRootSmartAccount({
-          walletClient,
-          // wagmi and the toolkit each resolve their own (identical) viem copy,
-          // so TS sees two unrelated PublicClient types — same client at runtime.
-          publicClient: publicClient as unknown as PublicClient,
-        });
-        rootAccountAddress = rootSA.address;
+      // Manager grant is an ERC-7715 permission the user approves in MetaMask
+      // (MetaMask auto-upgrades the EOA to a 7702 smart account). The root is the
+      // user's own account; otherwise (mock) we keep the one-call EOA path.
+      if (config.rootDelegationRequired && !walletClient) {
+        throw new Error("Wallet not ready to grant the root permission");
       }
 
       const { mission, rootDelegation } = await createMission({
         goal: missionGoal,
         budget,
-        rootAccount: rootAccountAddress,
+        // The root account is the user's EOA — MetaMask upgrades it in place.
+        rootAccount: address,
       });
 
-      if (rootDelegation.required && rootSA) {
-        setPhase("Awaiting your signature in MetaMask…");
-        const wire = await signRootDelegation({
-          rootAccount: rootSA,
+      if (rootDelegation.required && walletClient) {
+        setPhase("Awaiting your approval in MetaMask…");
+        const wire = await requestRootGrant({
+          walletClient: walletClient as WalletClient<
+            Transport,
+            Chain | undefined,
+            Account
+          >,
           managerAddress: rootDelegation.managerAddress as Address,
           chainId: rootDelegation.chainId,
           tokenAddress: rootDelegation.tokenAddress as Address,
@@ -220,10 +208,11 @@ export function MissionPanel({
       )}
 
       <p className="mt-auto text-[10px] leading-relaxed text-slate-600">
-        When the orchestrator runs the real DelegationPort, launching prompts you
-        to sign the root → Manager ERC-7710 delegation from your MetaMask Smart
-        Account — a real, budget-capped grant. Deeper edges are signed by the
-        agent Smart Accounts; x402 purchases and off-chain revocation follow.
+        When the orchestrator runs the real DelegationPort, launching asks you to
+        approve a root → Manager permission in MetaMask (ERC-7715) — MetaMask
+        upgrades your account and returns a real, budget-capped grant. Deeper
+        edges are signed by the agent Smart Accounts; x402 purchases and
+        off-chain revocation follow.
       </p>
     </div>
   );

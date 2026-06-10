@@ -1,106 +1,123 @@
 /**
- * Option A — the browser side of the ROOT → Manager ERC-7710 delegation.
+ * Option A — the browser side of the ROOT → Manager grant, via **ERC-7715
+ * Advanced Permissions**.
  *
- * The root authority in AuthorityOS is the user's MetaMask Smart Account. Its
- * delegations can only be signed where the key lives: the browser. So when the
- * orchestrator runs a real DelegationPort, the web app upgrades the connected
- * account to a counterfactual Smart Account, builds the root → Manager
- * delegation (budget-capped in USDC), and signs it (ERC-1271 / EIP-712) for the
- * user to approve in MetaMask — then posts the signature to the orchestrator,
- * which ingests it so that edge is a REAL grant the judges can verify.
+ * The root authority in AuthorityOS is the user's MetaMask account. Earlier we
+ * built a counterfactual Hybrid Smart Account in the browser and signed an
+ * ERC-7710 delegation from it — but the MetaMask x402 facilitator rejects that
+ * account model: it requires the payer to be an **EIP-7702** account (the EOA
+ * upgraded in place to delegate to `EIP7702StatelessDeleGator`). We can't perform
+ * that upgrade ourselves (pinned viem refuses to `signAuthorization` for injected
+ * accounts), so we use the *second* qualification path the facilitator accepts:
+ * ERC-7715.
  *
- * Creation is OFF-CHAIN (a signature, no tx, no funds): the Smart Account is
- * counterfactual and never deployed here — the same mechanic the Day-1
- * delegation spike proved.
+ * `requestExecutionPermissions` (`wallet_grantPermissions`) asks MetaMask for a
+ * budget-scoped permission (`erc20-token-periodic`, USDC, granted to the Manager
+ * Smart Account). MetaMask **auto-upgrades the user's EOA to a 7702 smart
+ * account** (Flask 13.9.0+) — exactly the upgrade the facilitator demands — and
+ * returns an already-encoded `permissionsContext` + the `delegationManager`. That
+ * is the precise shape our PaymentPort feeds the x402 facilitator, so no
+ * re-encoding happens on our side and creation stays off-chain (a signature
+ * prompt, no tx, no funds spent until a redemption moves USDC).
  */
 
-import type { Account, Chain, PublicClient, Transport, WalletClient, Hex } from "viem";
-import {
-  Implementation,
-  toMetaMaskSmartAccount,
-  createDelegation,
-  getDeleGatorEnvironment,
-  type MetaMaskSmartAccount,
-} from "@metamask/delegation-toolkit";
-import type { Address, SignedDelegationWire } from "@authorityos/shared";
+import type { Account, Chain, Transport, WalletClient, Hex } from "viem";
+import { erc7715ProviderActions } from "@metamask/delegation-toolkit/experimental";
+import type { Address, RootGrantWire } from "@authorityos/shared";
+
+/** Default permission validity window: 1 day (seconds). */
+const DEFAULT_EXPIRY_SECONDS = 24 * 60 * 60;
+/** Default budget period: 1 year (seconds) — a single long window for the demo. */
+const DEFAULT_PERIOD_SECONDS = 365 * 24 * 60 * 60;
 
 /**
- * Fixed CREATE2 salt for the user's root Smart Account, so the same connected
- * EOA always derives the same root SA address across sessions (a stable root
- * node in the authority graph).
+ * The subset of an ERC-7715 `PermissionResponse` we read. Kept structural so the
+ * mapper is unit-testable without constructing the toolkit's full union type.
  */
-const ROOT_DEPLOY_SALT =
-  "0x0000000000000000000000000000000000000000000000000000000000000001" as Hex;
-
-/**
- * Build (counterfactually) the user's root MetaMask Smart Account from the
- * connected wallet. The connected EOA is the Smart Account's owner; signing goes
- * through the wallet (MetaMask prompts the user). No deployment, no funds.
- */
-export async function buildUserRootSmartAccount(opts: {
-  /** A connected wallet client (account present), e.g. wagmi's useWalletClient. */
-  walletClient: WalletClient<Transport, Chain | undefined, Account>;
-  publicClient: PublicClient;
-}): Promise<MetaMaskSmartAccount> {
-  const owner = opts.walletClient.account;
-  return toMetaMaskSmartAccount({
-    client: opts.publicClient,
-    implementation: Implementation.Hybrid,
-    // Hybrid deploy params: [owner EOA, p256 keyIds[], xs[], ys[]] — owner-only.
-    deployParams: [owner.address, [], [], []],
-    deploySalt: ROOT_DEPLOY_SALT,
-    signer: { walletClient: opts.walletClient },
-  });
+export interface Erc7715PermissionResponse {
+  /** The opaque, already-encoded permission context the facilitator redeems. */
+  context?: Hex;
+  /** 7702 account dependency info (factory/factoryData) for the upgraded account. */
+  dependencyInfo?: Array<{ factory: Hex; factoryData: Hex }>;
+  /** Where the DelegationManager address comes back. */
+  signerMeta?: { delegationManager?: Hex };
 }
 
-/** Map a toolkit delegation + its signature to the orchestrator wire form. */
-export function toSignedDelegationWire(
-  delegation: {
-    delegate: Hex;
-    delegator: Hex;
-    authority: Hex;
-    caveats: ReadonlyArray<{ enforcer: Hex; terms: Hex; args: Hex }>;
-    salt: Hex;
-  },
-  signature: Hex,
-): SignedDelegationWire {
+/**
+ * Map an ERC-7715 permission response to the orchestrator wire form. The Manager
+ * is the delegate (the permission's `signer`); the delegator is the user's EOA
+ * (which MetaMask upgraded to a 7702 account and whose USDC will move).
+ */
+export function toRootGrantWire(
+  response: Erc7715PermissionResponse,
+  delegate: Address,
+  delegator: Address,
+): RootGrantWire {
+  const permissionsContext = response.context;
+  const delegationManager = response.signerMeta?.delegationManager;
+  if (!permissionsContext) {
+    throw new Error("ERC-7715 grant returned no permission context");
+  }
+  if (!delegationManager) {
+    throw new Error("ERC-7715 grant returned no delegationManager in signerMeta");
+  }
   return {
-    delegate: delegation.delegate as Address,
-    delegator: delegation.delegator as Address,
-    authority: delegation.authority,
-    caveats: delegation.caveats.map((c) => ({
-      enforcer: c.enforcer as Address,
-      terms: c.terms,
-      args: c.args,
+    delegate,
+    delegator,
+    permissionsContext,
+    delegationManager,
+    accountMetadata: response.dependencyInfo?.map((d) => ({
+      factory: d.factory,
+      factoryData: d.factoryData,
     })),
-    salt: delegation.salt,
-    signature,
   };
 }
 
 /**
- * Build + sign the ROOT → Manager delegation, budget-capped in USDC. Prompts the
- * user to sign in MetaMask. Returns the wire form ready to POST.
+ * Request the ROOT → Manager permission from MetaMask (ERC-7715). Prompts the
+ * user to approve a budget-capped USDC spend that the Manager Smart Account may
+ * redeem. Returns the wire form ready to POST to the orchestrator.
  */
-export async function signRootDelegation(opts: {
-  rootAccount: MetaMaskSmartAccount;
+export async function requestRootGrant(opts: {
+  /** A connected wallet client (account present), e.g. wagmi's useWalletClient. */
+  walletClient: WalletClient<Transport, Chain | undefined, Account>;
+  /** The pre-minted Manager Smart Account the permission is granted to. */
   managerAddress: Address;
   chainId: number;
+  /** ERC-20 the budget is denominated in (USDC). */
   tokenAddress: Address;
   /** USDC budget cap in smallest units (6dp), as a string. */
   budgetCap: string;
-}): Promise<SignedDelegationWire> {
-  const environment = getDeleGatorEnvironment(opts.chainId);
-  const delegation = createDelegation({
-    environment,
-    from: opts.rootAccount.address,
-    to: opts.managerAddress,
-    scope: {
-      type: "erc20TransferAmount",
-      tokenAddress: opts.tokenAddress,
-      maxAmount: BigInt(opts.budgetCap),
+  /** Permission validity window in seconds (default 1 day). */
+  expirySeconds?: number;
+  /** Period the budget applies over, in seconds (default 1 year). */
+  periodDurationSeconds?: number;
+}): Promise<RootGrantWire> {
+  const provider = opts.walletClient.extend(erc7715ProviderActions());
+  const now = Math.floor(Date.now() / 1000);
+
+  const [response] = await provider.requestExecutionPermissions([
+    {
+      chainId: opts.chainId,
+      // The Manager Smart Account is the grantee that may redeem the spend.
+      signer: opts.managerAddress,
+      expiry: now + (opts.expirySeconds ?? DEFAULT_EXPIRY_SECONDS),
+      isAdjustmentAllowed: true,
+      permission: {
+        type: "erc20-token-periodic",
+        data: {
+          tokenAddress: opts.tokenAddress,
+          periodAmount: BigInt(opts.budgetCap),
+          periodDuration: opts.periodDurationSeconds ?? DEFAULT_PERIOD_SECONDS,
+          justification:
+            "AuthorityOS root → Manager mission budget (budget-capped USDC)",
+        },
+      },
     },
-  });
-  const signature = await opts.rootAccount.signDelegation({ delegation });
-  return toSignedDelegationWire(delegation, signature);
+  ]);
+
+  if (!response) {
+    throw new Error("ERC-7715 permission request returned no grant");
+  }
+  return toRootGrantWire(response, opts.managerAddress, opts.walletClient.account.address);
 }

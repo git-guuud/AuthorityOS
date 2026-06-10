@@ -157,10 +157,10 @@ app.post("/missions", async (req, res) => {
 });
 
 /**
- * Phase 2 of mission launch (Option A). Accept the browser-signed ROOT → Manager
- * ERC-7710 delegation, ingest it into the real DelegationPort (so that edge is a
- * REAL grant, and `revoke` can later tear it down), then start the engine reusing
- * the pre-minted Manager identity.
+ * Phase 2 of mission launch (Option A). Accept the browser-granted ROOT → Manager
+ * ERC-7715 permission context, ingest it into the real DelegationPort (so that
+ * edge is a REAL grant, and `revoke` can later tear it down), then start the
+ * engine reusing the pre-minted Manager identity.
  */
 app.post("/missions/:id/root-delegation", (req, res) => {
   const pending = pendingRuns.get(req.params.id);
@@ -176,12 +176,18 @@ app.post("/missions/:id/root-delegation", (req, res) => {
   }
 
   const wire = req.body;
-  if (!wire?.signature || !wire?.delegate || !wire?.delegator) {
-    return res
-      .status(400)
-      .json({ error: "a signed delegation (delegate, delegator, signature) is required" });
+  if (
+    !wire?.permissionsContext ||
+    !wire?.delegationManager ||
+    !wire?.delegate ||
+    !wire?.delegator
+  ) {
+    return res.status(400).json({
+      error:
+        "an ERC-7715 root grant (delegate, delegator, permissionsContext, delegationManager) is required",
+    });
   }
-  // The signature must grant authority to the Manager we minted, from the root.
+  // The permission must grant authority to the Manager we minted, from the root.
   const { mission, managerIdentity } = pending;
   if (wire.delegate.toLowerCase() !== managerIdentity.address.toLowerCase()) {
     return res.status(400).json({ error: "delegate does not match the minted Manager" });

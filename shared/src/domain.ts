@@ -121,29 +121,43 @@ export interface Delegation {
 }
 
 /**
- * A fully-signed ERC-7710 delegation, serialized for transport over HTTP
- * (browser → orchestrator). This is the on-the-wire form of the MetaMask
- * Delegation Toolkit's `Delegation` struct plus its ERC-1271 signature.
+ * A browser-granted ROOT → Manager permission, serialized for transport over
+ * HTTP (browser → orchestrator). This is the result of an **ERC-7715 Advanced
+ * Permissions** request (`wallet_requestExecutionPermissions`): MetaMask
+ * auto-upgrades the user's EOA to an EIP-7702 smart account and returns an opaque,
+ * already-encoded permission context (plus the DelegationManager that redeems it)
+ * — exactly the shape the x402 facilitator's erc7710 scheme settles.
  *
- * Used by Option A: the ROOT → Manager edge's delegator is the user's MetaMask
- * Smart Account, signable only in the browser. The web app builds + signs this
- * delegation and POSTs it to the orchestrator, which ingests it so that edge is
- * a REAL on-chain-grade grant (not a server-side mock). Every field is a string
- * so `salt` (a uint256) survives JSON without precision loss.
+ * Used by Option A: the root authority is the user's MetaMask account, and only
+ * the browser can grant from it. The web app requests the permission, the user
+ * approves in MetaMask, and we POST this context to the orchestrator, which
+ * ingests it so the ROOT → Manager edge is a REAL grant (not a server-side mock).
+ *
+ * We deliberately do NOT round-trip a raw `Delegation` struct + signature: with
+ * ERC-7715 the toolkit/MetaMask own the encoding, and the facilitator demands the
+ * 7702 account model that a manually-built counterfactual Smart Account can't
+ * satisfy. Every field is a string so it survives JSON intact.
  */
-export interface SignedDelegationWire {
-  /** Delegate (child) — the Manager agent's Smart Account address. */
+export interface RootGrantWire {
+  /** Delegate — the Manager agent's Smart Account (the permission's `signer`). */
   delegate: Address;
-  /** Delegator (parent) — the user's root MetaMask Smart Account. */
+  /**
+   * Delegator — the user's EOA, which MetaMask auto-upgrades to an EIP-7702
+   * smart account when granting. This is the account whose USDC ultimately moves.
+   */
   delegator: Address;
-  /** ERC-7710 authority root (ROOT_AUTHORITY for a top-level grant). */
-  authority: string;
-  /** Scope/budget caveats as the toolkit encodes them (hex terms/args). */
-  caveats: Array<{ enforcer: Address; terms: string; args: string }>;
-  /** The toolkit's uint256 salt, hex-encoded (e.g. "0x" for zero). */
-  salt: string;
-  /** The ERC-1271 signature over the EIP-712 delegation. */
-  signature: string;
+  /**
+   * The ERC-7715 encoded permission context (`PermissionResponse.context`) — the
+   * opaque blob the facilitator redeems to move funds. No re-encoding on our side.
+   */
+  permissionsContext: string;
+  /** DelegationManager the facilitator calls `redeemDelegations` on. */
+  delegationManager: string;
+  /**
+   * Optional 7702 account dependency info (factory/factoryData) MetaMask returns,
+   * for callers that must deploy/upgrade the account before redeeming.
+   */
+  accountMetadata?: Array<{ factory: string; factoryData: string }>;
 }
 
 // ─── Capability (acquired via x402) ──────────────────────────────────────────

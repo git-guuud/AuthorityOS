@@ -9,7 +9,6 @@ import {
 } from "viem";
 import { baseSepolia } from "viem/chains";
 import {
-  createDelegation,
   getDeleGatorEnvironment,
   ROOT_AUTHORITY,
 } from "@metamask/delegation-toolkit";
@@ -19,7 +18,7 @@ import {
 } from "@metamask/delegation-toolkit/utils";
 import { AgentKeystore } from "./keystore.js";
 import { RealDelegationAdapter, isRootDelegationSink } from "./delegation.js";
-import type { Delegation, SignedDelegationWire } from "@authorityos/shared";
+import type { Delegation, RootGrantWire } from "@authorityos/shared";
 
 // Counterfactual SA derivation + EIP-712 signing are LOCAL (CREATE2 + the Hybrid
 // owner signature), so these need no live RPC — the client just carries the
@@ -157,11 +156,11 @@ describe("RealDelegationAdapter — buildRedemption (x402 PaymentPort source)", 
     ).rejects.toThrow(/no delegation held/i);
   });
 
-  it("redeems a browser-ingested root delegation by delegate address", async () => {
+  it("redeems an ingested ERC-7715 root grant directly when the Manager buys (single-hop)", async () => {
     const keystore = new AgentKeystore(client, "deleg-seed");
     const manager = await keystore.create();
     const adapter = new RealDelegationAdapter(keystore, config);
-    const { wire } = await signedRootWire({ managerAddress: manager.address });
+    const { wire, rootAddress } = rootGrantWire({ managerAddress: manager.address });
 
     adapter.ingestSignedRootDelegation(wire);
     const redemption = await adapter.buildRedemption({
@@ -170,23 +169,29 @@ describe("RealDelegationAdapter — buildRedemption (x402 PaymentPort source)", 
       asset: USDC,
       payTo: "0x1111111111111111111111111111111111111111",
     });
-    expect(redemption.delegator.toLowerCase()).toBe(wire.delegator.toLowerCase());
-    expect(isHex(redemption.permissionContext)).toBe(true);
+
+    // The 7715 context is redeemed VERBATIM (MetaMask owns its encoding); the
+    // delegator is the user's EOA whose USDC moves, and the DelegationManager is
+    // the one MetaMask returned — exactly what the x402 facilitator settles.
+    expect(redemption.permissionContext).toBe(wire.permissionsContext);
+    expect(redemption.delegationManager).toBe(wire.delegationManager);
+    expect(redemption.delegator.toLowerCase()).toBe(rootAddress.toLowerCase());
   });
 
-  it("parent-chains a 3-level tree so a leaf's redemption traces back to the root", async () => {
+  it("parent-chains SERVER-SIGNED edges among themselves (the 7715 root is the deferred multi-hop boundary)", async () => {
     const keystore = new AgentKeystore(client, "deleg-seed");
     const manager = await keystore.create();
     const specialist = await keystore.create();
     const sub = await keystore.create();
     const adapter = new RealDelegationAdapter(keystore, config);
 
-    // root → manager (browser-signed, ROOT_AUTHORITY), then two server-signed,
-    // narrowing edges: manager → specialist → sub.
-    const { wire, rootAddress } = await signedRootWire({
-      managerAddress: manager.address,
-      maxAmount: 50_000_000n,
-    });
+    // root → manager is an ERC-7715 permission whose context is OPAQUE (no
+    // toolkit Delegation struct), so the Manager has no toolkit chain to extend.
+    // The server-signed manager → specialist → sub edges therefore chain among
+    // themselves, rooting at the Manager (a fresh ROOT_AUTHORITY grant) rather
+    // than at the user's EOA. Tracing through the 7715 context to the EOA is the
+    // deferred multi-hop step (STATUS.md).
+    const { wire } = rootGrantWire({ managerAddress: manager.address });
     adapter.ingestSignedRootDelegation(wire);
     await adapter.delegate({
       missionId: "m1",
@@ -210,32 +215,29 @@ describe("RealDelegationAdapter — buildRedemption (x402 PaymentPort source)", 
       payTo: "0x1111111111111111111111111111111111111111",
     });
 
-    // The leaf's permission context is the FULL chain, ordered leaf → root.
+    // The server-signed chain is leaf → root: specialist → sub, then manager →
+    // specialist (rooted at the Manager, NOT the EOA root grant).
     const [decoded] = decodePermissionContexts([redemption.permissionContext]);
     const chain = decoded ?? [];
-    expect(chain).toHaveLength(3);
+    expect(chain).toHaveLength(2);
 
-    const [leaf, mid, rootLink] = chain as [
-      (typeof chain)[number],
+    const [leaf, rootLink] = chain as [
       (typeof chain)[number],
       (typeof chain)[number],
     ];
-    // Edge identities, leaf → root.
     expect(leaf.delegate.toLowerCase()).toBe(sub.address.toLowerCase());
     expect(leaf.delegator.toLowerCase()).toBe(specialist.address.toLowerCase());
-    expect(mid.delegate.toLowerCase()).toBe(specialist.address.toLowerCase());
-    expect(mid.delegator.toLowerCase()).toBe(manager.address.toLowerCase());
-    expect(rootLink.delegate.toLowerCase()).toBe(manager.address.toLowerCase());
-    expect(rootLink.delegator.toLowerCase()).toBe(rootAddress.toLowerCase());
+    expect(rootLink.delegate.toLowerCase()).toBe(specialist.address.toLowerCase());
+    expect(rootLink.delegator.toLowerCase()).toBe(manager.address.toLowerCase());
 
-    // Only the root link is a ROOT_AUTHORITY grant; the others chain to their
-    // parent (authority = hash(parent)) — the true-redelegation invariant.
+    // The Manager edge is the chain's ROOT_AUTHORITY; the leaf chains to its
+    // parent (authority = hash(parent)) — the true-redelegation invariant holds
+    // for the server-signed portion.
     expect(rootLink.authority).toBe(ROOT_AUTHORITY);
-    expect(mid.authority).toBe(getDelegationHashOffchain(rootLink));
-    expect(leaf.authority).toBe(getDelegationHashOffchain(mid));
+    expect(leaf.authority).toBe(getDelegationHashOffchain(rootLink));
 
-    // Funds move from the ROOT of the chain, not the immediate parent.
-    expect(redemption.delegator.toLowerCase()).toBe(rootAddress.toLowerCase());
+    // The server-signed chain roots at the Manager SA (the deferred boundary).
+    expect(redemption.delegator.toLowerCase()).toBe(manager.address.toLowerCase());
   });
 });
 
@@ -291,62 +293,54 @@ describe("RealDelegationAdapter — revoke (off-chain teardown)", () => {
   });
 });
 
+/** A DelegationManager address the browser's ERC-7715 grant reports (fake). */
+const ROOT_DELEGATION_MANAGER =
+  "0xdb9B1e94B5b69Df7e401DDbedE43491141047dB3" as Hex;
+
 /**
- * Build a genuine browser-signed root → manager delegation wire. We mint the
- * "root" Smart Account in a SEPARATE keystore (so the adapter under test does NOT
- * control it — exactly like the user's browser SA) and sign with it.
+ * Build a browser-granted root → manager ERC-7715 permission wire. The
+ * permission context is OPAQUE (MetaMask owns its encoding), so a test fixture is
+ * just a deterministic blob keyed off the Manager address — the adapter never
+ * decodes it, it redeems it verbatim. The `delegator` is the user's EOA (the
+ * 7702 account the adapter under test does NOT control — exactly like the real
+ * MetaMask account).
  */
-async function signedRootWire(opts: {
-  rootSeed?: string;
+function rootGrantWire(opts: {
   managerAddress: Hex;
-  maxAmount?: bigint;
-}): Promise<{ wire: SignedDelegationWire; rootAddress: Hex }> {
-  const signerKeystore = new AgentKeystore(client, opts.rootSeed ?? "browser-root");
-  const rootSA = await signerKeystore.create();
-  const environment = getDeleGatorEnvironment(baseSepolia.id);
-  const delegation = createDelegation({
-    environment,
-    from: rootSA.address,
-    to: opts.managerAddress,
-    scope: {
-      type: "erc20TransferAmount",
-      tokenAddress: USDC,
-      maxAmount: opts.maxAmount ?? 50_000_000n,
-    },
-  });
-  const signature = await rootSA.signDelegation({ delegation });
-  const wire: SignedDelegationWire = {
-    delegate: delegation.delegate,
-    delegator: delegation.delegator,
-    authority: delegation.authority,
-    caveats: delegation.caveats.map((c) => ({
-      enforcer: c.enforcer,
-      terms: c.terms,
-      args: c.args,
-    })),
-    salt: delegation.salt.toString(),
-    signature,
+  delegator?: Hex;
+}): { wire: RootGrantWire; rootAddress: Hex } {
+  const rootAddress = (opts.delegator ??
+    "0x1111111111111111111111111111111111111111") as Hex;
+  // A deterministic, unique opaque context per Manager (the real one is the
+  // ERC-7715 `PermissionResponse.context`).
+  const permissionsContext = keccak256(opts.managerAddress);
+  const wire: RootGrantWire = {
+    delegate: opts.managerAddress,
+    delegator: rootAddress,
+    permissionsContext,
+    delegationManager: ROOT_DELEGATION_MANAGER,
+    accountMetadata: [{ factory: "0x000000000000000000000000000000000000fac7", factoryData: "0xdeadbeef" }],
   };
-  return { wire, rootAddress: rootSA.address };
+  return { wire, rootAddress };
 }
 
-describe("RealDelegationAdapter — Option A (browser-signed root delegation)", () => {
-  it("delegate() on an ingested edge returns the REAL pre-signed grant (not mocked)", async () => {
+describe("RealDelegationAdapter — Option A (browser-granted ERC-7715 root permission)", () => {
+  it("delegate() on an ingested edge returns the REAL granted permission (not mocked)", async () => {
     const keystore = new AgentKeystore(client, "deleg-seed");
     const manager = await keystore.create();
-    const { wire, rootAddress } = await signedRootWire({
+    const { wire, rootAddress } = rootGrantWire({
       managerAddress: manager.address,
     });
     const adapter = new RealDelegationAdapter(keystore, config);
 
     const { delegationRef } = adapter.ingestSignedRootDelegation(wire);
-    expect(delegationRef).toBe(keccak256(wire.signature as Hex));
+    expect(delegationRef).toBe(keccak256(wire.permissionsContext as Hex));
 
     // The engine still calls delegate() for the root → Manager edge; with the
-    // ingested signature it resolves to the REAL grant instead of the mock.
+    // ingested ERC-7715 permission it resolves to the REAL grant, not the mock.
     const receipt = await adapter.delegate({
       missionId: "m1",
-      fromAddress: rootAddress, // the browser root the keystore does NOT control
+      fromAddress: rootAddress, // the user's EOA the keystore does NOT control
       toAddress: manager.address,
       budgetCap: "50000000",
       caveats: [],
@@ -356,10 +350,10 @@ describe("RealDelegationAdapter — Option A (browser-signed root delegation)", 
     expect(receipt.tx).toMatchObject({ kind: "delegation", hash: null, mocked: false });
   });
 
-  it("revoke() tears down an ingested root delegation off-chain", async () => {
+  it("revoke() tears down an ingested ERC-7715 root permission off-chain", async () => {
     const keystore = new AgentKeystore(client, "deleg-seed");
     const manager = await keystore.create();
-    const { wire } = await signedRootWire({ managerAddress: manager.address });
+    const { wire } = rootGrantWire({ managerAddress: manager.address });
     const adapter = new RealDelegationAdapter(keystore, config);
 
     const { delegationRef } = adapter.ingestSignedRootDelegation(wire);

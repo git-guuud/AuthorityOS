@@ -45,7 +45,7 @@ import {
   type Delegation as ToolkitDelegation,
 } from "@metamask/delegation-toolkit";
 import { encodePermissionContexts } from "@metamask/delegation-toolkit/utils";
-import type { Address, SignedDelegationWire } from "@authorityos/shared";
+import type { Address, RootGrantWire } from "@authorityos/shared";
 import type {
   DelegateParams,
   DelegationPort,
@@ -64,12 +64,27 @@ import type { AgentKeystore } from "./keystore.js";
 type SignedDelegation = ToolkitDelegation & { signature: Hex };
 
 /**
- * Capability mixed into the real DelegationPort: ingest a browser-signed root
- * delegation (Option A). The orchestrator's HTTP layer feature-detects this so
- * the mock adapter (which doesn't implement it) is simply skipped.
+ * A browser-granted ROOT → Manager permission (ERC-7715 Advanced Permissions).
+ * Unlike a server-signed {@link SignedDelegation}, the permission context is an
+ * opaque, already-encoded blob MetaMask returns — we never re-encode it. The
+ * `delegator` is the user's EOA (upgraded in place to a 7702 account), the
+ * account whose USDC moves when the Manager redeems.
+ */
+interface Erc7715RootGrant {
+  delegate: Address;
+  delegator: Address;
+  permissionsContext: Hex;
+  delegationManager: Hex;
+  accountMetadata?: Array<{ factory: Hex; factoryData: Hex }>;
+}
+
+/**
+ * Capability mixed into the real DelegationPort: ingest a browser-granted root
+ * permission (Option A — ERC-7715). The orchestrator's HTTP layer feature-detects
+ * this so the mock adapter (which doesn't implement it) is simply skipped.
  */
 export interface RootDelegationSink {
-  ingestSignedRootDelegation(wire: SignedDelegationWire): { delegationRef: string };
+  ingestSignedRootDelegation(wire: RootGrantWire): { delegationRef: string };
 }
 
 /** Does this DelegationPort accept a browser-signed root delegation (Option A)? */
@@ -102,12 +117,16 @@ export class RealDelegationAdapter
   /** delegationRef → the signed delegation, so `revoke` can find + discard it. */
   private readonly signed = new Map<string, SignedDelegation>();
   /**
-   * Browser-signed edges (Option A): "delegator→delegate" → signed delegation.
-   * The root → Manager delegator is the user's browser Smart Account, which the
-   * keystore can't sign as; instead the UI pre-signs it and posts it here, and
-   * `sign()` returns it as a REAL grant for that edge.
+   * Browser-granted ROOT → Manager permissions (Option A — ERC-7715), indexed
+   * three ways: by edge ("delegator→delegate") so `sign()` returns it as REAL for
+   * that edge; by delegate (lowercased) so `buildRedemption` redeems it directly
+   * when the Manager pays; and by delegationRef so `revoke` can discard it. The
+   * root delegator is the user's MetaMask account, which the keystore can't sign
+   * as; the UI requests the permission and posts the context here.
    */
-  private readonly preSignedEdges = new Map<string, SignedDelegation>();
+  private readonly rootGrantByEdge = new Map<string, Erc7715RootGrant>();
+  private readonly rootGrantByDelegate = new Map<string, Erc7715RootGrant>();
+  private readonly rootGrantByRef = new Map<string, Erc7715RootGrant>();
   /**
    * delegate address (lowercased) → its full authority chain, ordered leaf → root
    * (the delegate's own inbound delegation first, then its parent, … , ending in
@@ -136,35 +155,30 @@ export class RealDelegationAdapter
   }
 
   /**
-   * Ingest a browser-signed root → Manager delegation (Option A). The UI signs
-   * it as the user's Smart Account (the only place that key lives) and posts it;
-   * we reconstruct the toolkit struct, retain it (so `revoke` can discard it and
-   * so `sign()` returns it as real for that edge), and return its ref.
+   * Ingest a browser-granted root → Manager permission (Option A — ERC-7715). The
+   * UI requests the permission from MetaMask (which upgrades the user's EOA to a
+   * 7702 account and returns the encoded context) and posts it; we retain the
+   * grant so `sign()` returns it as real for the root edge, `buildRedemption`
+   * redeems it directly when the Manager pays, and `revoke` can discard it. The
+   * ref is the keccak of the opaque context (stable + unique per grant).
    */
-  ingestSignedRootDelegation(wire: SignedDelegationWire): { delegationRef: string } {
-    const signedDelegation: SignedDelegation = {
-      delegate: wire.delegate as ViemAddress,
-      delegator: wire.delegator as ViemAddress,
-      authority: wire.authority as Hex,
-      caveats: wire.caveats.map((c) => ({
-        enforcer: c.enforcer as ViemAddress,
-        terms: c.terms as Hex,
-        args: c.args as Hex,
+  ingestSignedRootDelegation(wire: RootGrantWire): { delegationRef: string } {
+    const grant: Erc7715RootGrant = {
+      delegate: wire.delegate,
+      delegator: wire.delegator,
+      permissionsContext: wire.permissionsContext as Hex,
+      delegationManager: wire.delegationManager as Hex,
+      accountMetadata: wire.accountMetadata?.map((m) => ({
+        factory: m.factory as Hex,
+        factoryData: m.factoryData as Hex,
       })),
-      salt: wire.salt as Hex,
-      signature: wire.signature as Hex,
     };
-    const delegationRef = keccak256(signedDelegation.signature);
-    this.signed.set(delegationRef, signedDelegation);
-    this.preSignedEdges.set(
-      edgeKey(wire.delegator, wire.delegate),
-      signedDelegation,
-    );
-    // Root of the authority tree: the Manager's chain is just this one grant,
-    // and every edge the Manager later signs chains onto it.
-    this.chainByDelegate.set(wire.delegate.toLowerCase(), [signedDelegation]);
+    const delegationRef = keccak256(grant.permissionsContext);
+    this.rootGrantByEdge.set(edgeKey(wire.delegator, wire.delegate), grant);
+    this.rootGrantByDelegate.set(wire.delegate.toLowerCase(), grant);
+    this.rootGrantByRef.set(delegationRef, grant);
     console.log(
-      `[delegation] ingested browser-signed root delegation ` +
+      `[delegation] ingested ERC-7715 root permission ` +
         `${wire.delegator} → ${wire.delegate} (ref ${delegationRef.slice(0, 12)}…)`,
     );
     return { delegationRef };
@@ -179,17 +193,17 @@ export class RealDelegationAdapter
     params: DelegateParams,
     kind: "delegation" | "redelegation",
   ): Promise<DelegationReceipt> {
-    // Option A: the root → Manager edge was signed in the browser (the user's
-    // Smart Account) and ingested. Use that real signed delegation rather than
+    // Option A: the root → Manager edge was granted in the browser (ERC-7715,
+    // MetaMask-managed account) and ingested. Use that real permission rather than
     // signing server-side (we don't hold the root key) or falling back to a mock.
-    const preSigned = this.preSignedEdges.get(
+    const rootGrant = this.rootGrantByEdge.get(
       edgeKey(params.fromAddress, params.toAddress),
     );
-    if (preSigned) {
+    if (rootGrant) {
       return {
-        delegationRef: keccak256(preSigned.signature),
-        // A REAL ERC-7710 delegation (browser ERC-1271 signature); off-chain
-        // creation, so no tx / hash. Not a stub → `mocked: false`.
+        delegationRef: keccak256(rootGrant.permissionsContext),
+        // A REAL ERC-7715 permission (MetaMask-approved); off-chain creation, so
+        // no tx / hash. Not a stub → `mocked: false`.
         tx: {
           kind,
           status: "confirmed",
@@ -213,12 +227,15 @@ export class RealDelegationAdapter
     }
 
     // Parent-chaining (the `spike:redelegation` shape): if the delegator itself
-    // holds an inbound delegation, chain this grant onto it so its `authority`
-    // is `hash(parent)` — a genuine *subset* of the authority the delegator was
-    // granted, redeemable all the way back to the root. A delegator with no
-    // inbound chain (only the user's root SA, signed in the browser) would mint a
-    // fresh ROOT_AUTHORITY grant — but in practice that edge is the pre-signed
-    // one handled above, so server-signed edges here are always chained.
+    // holds an inbound *toolkit* delegation, chain this grant onto it so its
+    // `authority` is `hash(parent)` — a genuine subset of the authority it was
+    // granted. NOTE: the root → Manager edge is now an ERC-7715 permission whose
+    // context is opaque (no toolkit `Delegation` struct), so the Manager has no
+    // entry here; a Manager → specialist edge therefore mints a fresh
+    // ROOT_AUTHORITY toolkit grant rather than chaining onto the 7715 root.
+    // Extending the chain *through* the 7715 context to the user's EOA is the
+    // deferred multi-hop step (STATUS.md) — for the single-hop proof the Manager
+    // is the buyer and redeems the 7715 grant directly (see `buildRedemption`).
     const parentChain = this.chainByDelegate.get(params.fromAddress.toLowerCase());
     const parentDelegation = parentChain?.[0];
 
@@ -271,6 +288,27 @@ export class RealDelegationAdapter
    */
   async revoke(params: RevokeParams): Promise<TxReceipt> {
     const ref = params.delegation.delegationRef;
+
+    // The ROOT → Manager edge is an ingested ERC-7715 grant — discard it from
+    // every 7715 index so it can never again be presented for redemption.
+    const rootGrant = ref ? this.rootGrantByRef.get(ref) : undefined;
+    if (ref && rootGrant) {
+      this.rootGrantByRef.delete(ref);
+      this.rootGrantByEdge.delete(edgeKey(rootGrant.delegator, rootGrant.delegate));
+      this.rootGrantByDelegate.delete(rootGrant.delegate.toLowerCase());
+      console.log(
+        `[delegation] revoked off-chain ${rootGrant.delegator} → ` +
+          `${rootGrant.delegate} (ERC-7715 ref ${ref.slice(0, 12)}…) — grant discarded`,
+      );
+      return {
+        kind: "revocation",
+        status: "confirmed",
+        hash: null,
+        explorerUrl: null,
+        mocked: false,
+      };
+    }
+
     const signedDelegation = ref ? this.signed.get(ref) : undefined;
     if (!ref || !signedDelegation) {
       console.warn(
@@ -282,9 +320,6 @@ export class RealDelegationAdapter
 
     // Forget the grant so it can never be redeemed again (off-chain teardown).
     this.signed.delete(ref);
-    this.preSignedEdges.delete(
-      edgeKey(signedDelegation.delegator, signedDelegation.delegate),
-    );
     this.chainByDelegate.delete(signedDelegation.delegate.toLowerCase());
 
     console.log(
@@ -317,6 +352,19 @@ export class RealDelegationAdapter
    * USDC (myTasks.md); the encoding itself is real toolkit output.
    */
   async buildRedemption(ctx: RedemptionContext): Promise<DelegationRedemption> {
+    // Single-hop proof: when the buyer is the Manager (the ERC-7715 grantee),
+    // redeem the browser-granted permission directly — its context is already the
+    // exact blob the facilitator settles, and the delegator is the user's EOA
+    // (the 7702 account) whose USDC moves. No re-encoding on our side.
+    const rootGrant = this.rootGrantByDelegate.get(ctx.buyerAddress.toLowerCase());
+    if (rootGrant) {
+      return {
+        delegationManager: rootGrant.delegationManager,
+        permissionContext: rootGrant.permissionsContext,
+        delegator: rootGrant.delegator as Hex,
+      };
+    }
+
     const chain = this.chainByDelegate.get(ctx.buyerAddress.toLowerCase());
     if (!chain || chain.length === 0) {
       throw new Error(
