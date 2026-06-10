@@ -26,14 +26,19 @@ const delegatedCode = (impl: Hex): Hex => `0xef0100${impl.slice(2).toLowerCase()
 /**
  * A fake {@link UpgradeSponsor}: records the authorizations it's asked to submit
  * and hands back a canned tx hash, so the keystore's upgrade logic (which *signs*
- * the 7702 authorization) is verifiable offline. `code` lets a test simulate an
- * already-upgraded EOA (idempotency).
+ * the 7702 authorization) is verifiable offline. Stateful, modelling real RPC
+ * propagation: `getCode` returns the 7702 delegation only AFTER `submitUpgrade`
+ * (so the keystore's post-upgrade visibility poll resolves), or from the start
+ * when constructed `alreadyUpgraded` (idempotency).
  */
 class FakeSponsor implements UpgradeSponsor {
   submitted: Array<{ authorization: SignedAuthorization; authority: Address }> = [];
-  constructor(private readonly code: Hex | undefined = undefined) {}
+  private hasCode: boolean;
+  constructor(alreadyUpgraded = false) {
+    this.hasCode = alreadyUpgraded;
+  }
   async getCode(): Promise<Hex | undefined> {
-    return this.code;
+    return this.hasCode ? delegatedCode(STATELESS_7702_IMPL) : undefined;
   }
   async getNonce(): Promise<number> {
     return 0;
@@ -43,6 +48,7 @@ class FakeSponsor implements UpgradeSponsor {
     authority: Address,
   ): Promise<Hex> {
     this.submitted.push({ authorization, authority });
+    this.hasCode = true; // the just-mined upgrade becomes visible (propagation)
     return "0xUPGRADEHASH" as Hex;
   }
 }
@@ -154,7 +160,7 @@ describe("AgentKeystore.ensureUpgraded (EIP-7702 on-chain upgrade)", () => {
   });
 
   it("is idempotent: skips an EOA already delegated to the 7702 DeleGator", async () => {
-    const sponsor = new FakeSponsor(delegatedCode(STATELESS_7702_IMPL));
+    const sponsor = new FakeSponsor(true); // already upgraded
     const ks = new AgentKeystore(client, "upgrade-seed", sponsor);
     const agent = await ks.create();
 

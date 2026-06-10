@@ -81,6 +81,8 @@ function isDelegatedTo(code: Hex | undefined, impl: Hex): boolean {
   return code.toLowerCase() === `${EIP7702_PREFIX}${impl.slice(2).toLowerCase()}`;
 }
 
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
 export class AgentKeystore {
   private n = 0;
   private readonly chainId: number;
@@ -192,7 +194,38 @@ export class AgentKeystore {
       `[keystore] upgraded ${address} → EIP-7702 DeleGator (impl ${impl.slice(0, 10)}…) ` +
         `via sponsor — tx ${txHash}`,
     );
+    // The tx is mined, but the very next reader (our own sub-hop signing via
+    // viem's `isDeployed`, and later the facilitator's settle) calls `getCode`
+    // immediately — and a load-balanced public RPC can lag the just-mined code
+    // across nodes, so an undeployed-looking 7702 account makes signing
+    // ERC-6492-wrap and throw. Poll until the delegation is actually visible so
+    // the upgrade is observable before we hand control back. (A private RPC
+    // avoids the lag entirely — recommended for a live run.)
+    await this.waitForUpgradeVisible(address, impl);
     return { upgraded: true, txHash };
+  }
+
+  /**
+   * Poll `getCode` until the EOA's EIP-7702 delegation is observable on the RPC
+   * the signer will use, so a just-mined upgrade doesn't race the next `getCode`.
+   * Bounded; warns rather than throws if propagation is unusually slow (the tx
+   * already succeeded — a retry / private RPC resolves it).
+   */
+  private async waitForUpgradeVisible(
+    address: Address,
+    impl: Hex,
+    attempts = 20,
+    delayMs = 750,
+  ): Promise<void> {
+    for (let i = 0; i < attempts; i++) {
+      if (isDelegatedTo(await this.sponsor!.getCode(address), impl)) return;
+      await sleep(delayMs);
+    }
+    console.warn(
+      `[keystore] upgrade tx for ${address} mined but its 7702 code is not yet ` +
+        `visible after ${attempts} polls — signing may race. Use a stable RPC_URL ` +
+        `(a private endpoint) for a reliable live settle.`,
+    );
   }
 
   /** Number of identities minted — handy for tests/diagnostics. */

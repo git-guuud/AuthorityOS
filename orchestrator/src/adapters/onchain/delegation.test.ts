@@ -26,14 +26,20 @@ import type { Address, Delegation, RootGrantWire } from "@authorityos/shared";
 /** Records the agent upgrades a {@link buildRedemption} triggers (none on-chain). */
 class FakeSponsor implements UpgradeSponsor {
   upgraded: Address[] = [];
+  private hasCode = false;
   async getCode(): Promise<Hex | undefined> {
-    return undefined; // never upgraded → ensureUpgraded will submit
+    // undefined until submit, then the 7702 designator — models propagation so
+    // the keystore's post-upgrade visibility poll resolves on the first check.
+    return this.hasCode
+      ? (`0xef0100${STATELESS_7702_IMPL.slice(2).toLowerCase()}` as Hex)
+      : undefined;
   }
   async getNonce(): Promise<number> {
     return 0;
   }
   async submitUpgrade(_authorization: unknown, authority: Address): Promise<Hex> {
     this.upgraded.push(authority);
+    this.hasCode = true;
     return "0xUPGRADE" as Hex;
   }
 }

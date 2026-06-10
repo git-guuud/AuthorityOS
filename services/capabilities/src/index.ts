@@ -52,11 +52,14 @@ const METAMASK_BASE_SEPOLIA_FACILITATOR =
 const facilitatorUrl =
   process.env.X402_ERC7710_FACILITATOR_URL ?? METAMASK_BASE_SEPOLIA_FACILITATOR;
 
-// Seller address payments settle to. Falls back to the demo root account so the
-// service still boots before a dedicated revenue wallet is configured.
+// Seller address payments settle to. Falls back to a burn address so the service
+// still boots before a dedicated revenue wallet is configured. Use `||` + trim
+// (not `??`) so a BLANK env var (`CAPABILITIES_PAYTO=` from the template) falls
+// through to the default — an empty payTo makes the facilitator reject the
+// payment with `invalid_exact_evm_payload / invalid payTo`.
 const payTo =
-  process.env.CAPABILITIES_PAYTO ??
-  process.env.SELLER_ADDRESS ??
+  process.env.CAPABILITIES_PAYTO?.trim() ||
+  process.env.SELLER_ADDRESS?.trim() ||
   "0x000000000000000000000000000000000000dEaD";
 
 const app = createCapabilityApp({
