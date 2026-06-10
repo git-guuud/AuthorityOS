@@ -37,7 +37,7 @@ import {
   Implementation,
   toMetaMaskSmartAccount,
   type MetaMaskSmartAccount,
-} from "@metamask/delegation-toolkit";
+} from "@metamask/smart-accounts-kit";
 import type { Address } from "@authorityos/shared";
 
 /** Counter → 32-byte CREATE2 deploy salt (deterministic, distinct per agent). */

@@ -9,13 +9,15 @@ import {
 } from "viem";
 import { baseSepolia } from "viem/chains";
 import {
-  getDeleGatorEnvironment,
+  createDelegation,
+  getSmartAccountsEnvironment,
   ROOT_AUTHORITY,
-} from "@metamask/delegation-toolkit";
+} from "@metamask/smart-accounts-kit";
 import {
-  decodePermissionContexts,
-  getDelegationHashOffchain,
-} from "@metamask/delegation-toolkit/utils";
+  decodeDelegations,
+  encodeDelegations,
+  hashDelegation,
+} from "@metamask/smart-accounts-kit/utils";
 import { AgentKeystore } from "./keystore.js";
 import { RealDelegationAdapter, isRootDelegationSink } from "./delegation.js";
 import type { Delegation, RootGrantWire } from "@authorityos/shared";
@@ -25,6 +27,11 @@ import type { Delegation, RootGrantWire } from "@authorityos/shared";
 // chain/transport `toMetaMaskSmartAccount` expects.
 const client = createPublicClient({ chain: baseSepolia, transport: http() }) as PublicClient;
 const USDC = "0x036CbD53842c5426634e7929541eC2318f3dCF7e" as Hex; // Base Sepolia
+const NETWORK = "eip155:84532";
+const PAYTO = "0x1111111111111111111111111111111111111111" as Hex;
+// A facilitator address the seller advertises in the 402 challenge — the Manager
+// constrains its redeemer sub-hop to it (one of the real MetaMask facilitators).
+const FACILITATOR = "0xB01caeA81234567890123456789012345678AbcD" as Hex;
 
 const config = {
   chainId: baseSepolia.id,
@@ -129,13 +136,14 @@ describe("RealDelegationAdapter — buildRedemption (x402 PaymentPort source)", 
       buyerAddress: buyer.address,
       amount: 500000n,
       asset: USDC,
-      payTo: "0x1111111111111111111111111111111111111111",
+      payTo: PAYTO,
+      network: NETWORK,
     });
 
     // Real toolkit output: the DelegationManager + the delegator whose funds move,
     // and a non-empty ABI-encoded permission context.
     expect(redemption.delegationManager).toBe(
-      getDeleGatorEnvironment(baseSepolia.id).DelegationManager,
+      getSmartAccountsEnvironment(baseSepolia.id).DelegationManager,
     );
     expect(redemption.delegator.toLowerCase()).toBe(parent.address.toLowerCase());
     expect(isHex(redemption.permissionContext)).toBe(true);
@@ -151,12 +159,13 @@ describe("RealDelegationAdapter — buildRedemption (x402 PaymentPort source)", 
         buyerAddress: "0x9999999999999999999999999999999999999999",
         amount: 1n,
         asset: USDC,
-        payTo: "0x1111111111111111111111111111111111111111",
+        payTo: PAYTO,
+        network: NETWORK,
       }),
     ).rejects.toThrow(/no delegation held/i);
   });
 
-  it("redeems an ingested ERC-7715 root grant directly when the Manager buys (single-hop)", async () => {
+  it("chains a Manager→facilitator sub-hop onto the ingested ERC-7715 root grant (single-hop)", async () => {
     const keystore = new AgentKeystore(client, "deleg-seed");
     const manager = await keystore.create();
     const adapter = new RealDelegationAdapter(keystore, config);
@@ -165,17 +174,51 @@ describe("RealDelegationAdapter — buildRedemption (x402 PaymentPort source)", 
     adapter.ingestSignedRootDelegation(wire);
     const redemption = await adapter.buildRedemption({
       buyerAddress: manager.address,
-      amount: 1n,
+      amount: 500_000n,
       asset: USDC,
-      payTo: "0x1111111111111111111111111111111111111111",
+      payTo: PAYTO,
+      network: NETWORK,
+      facilitatorAddresses: [FACILITATOR],
     });
 
-    // The 7715 context is redeemed VERBATIM (MetaMask owns its encoding); the
-    // delegator is the user's EOA whose USDC moves, and the DelegationManager is
-    // the one MetaMask returned — exactly what the x402 facilitator settles.
-    expect(redemption.permissionContext).toBe(wire.permissionsContext);
-    expect(redemption.delegationManager).toBe(wire.delegationManager);
+    // The redemption is a 2-hop chain: a fresh Manager→facilitator sub-hop chained
+    // onto the browser's root grant. This is the session-4 fix — the x402
+    // facilitator (not the Manager) must be the leaf redeemer of the on-chain
+    // redeemDelegations, so we can't hand the 7715 context over verbatim.
+    const chain = decodeDelegations(redemption.permissionContext);
+    expect(chain).toHaveLength(2);
+    const [subHop, rootLink] = chain as [
+      (typeof chain)[number],
+      (typeof chain)[number],
+    ];
+
+    // The root link is the ingested EOA → Manager grant (untouched).
+    expect(rootLink.delegator.toLowerCase()).toBe(rootAddress.toLowerCase());
+    expect(rootLink.delegate.toLowerCase()).toBe(manager.address.toLowerCase());
+
+    // The sub-hop is signed BY the Manager and chains onto the root grant
+    // (authority = hash(parent)) — a genuine subset of the Manager's authority.
+    expect(subHop.delegator.toLowerCase()).toBe(manager.address.toLowerCase());
+    expect(subHop.authority).toBe(hashDelegation(rootLink));
+    expect(subHop.signature.length).toBeGreaterThan(2); // really signed, not "0x"
+
+    // The sub-hop constrains its redeemer to the facilitator (a RedeemerEnforcer
+    // caveat) — so only the facilitator can present this chain on-chain.
+    const env = getSmartAccountsEnvironment(baseSepolia.id);
+    const redeemerCaveat = subHop.caveats.find(
+      (c) =>
+        c.enforcer.toLowerCase() ===
+        env.caveatEnforcers.RedeemerEnforcer!.toLowerCase(),
+    );
+    expect(redeemerCaveat).toBeDefined();
+    expect(redeemerCaveat!.terms.toLowerCase()).toContain(
+      FACILITATOR.slice(2).toLowerCase(),
+    );
+
+    // The delegator whose USDC moves is the user's EOA (root of the chain); the
+    // DelegationManager is the canonical one the facilitator settles against.
     expect(redemption.delegator.toLowerCase()).toBe(rootAddress.toLowerCase());
+    expect(redemption.delegationManager).toBe(env.DelegationManager);
   });
 
   it("parent-chains SERVER-SIGNED edges among themselves (the 7715 root is the deferred multi-hop boundary)", async () => {
@@ -212,13 +255,13 @@ describe("RealDelegationAdapter — buildRedemption (x402 PaymentPort source)", 
       buyerAddress: sub.address,
       amount: 1_000_000n,
       asset: USDC,
-      payTo: "0x1111111111111111111111111111111111111111",
+      payTo: PAYTO,
+      network: NETWORK,
     });
 
     // The server-signed chain is leaf → root: specialist → sub, then manager →
     // specialist (rooted at the Manager, NOT the EOA root grant).
-    const [decoded] = decodePermissionContexts([redemption.permissionContext]);
-    const chain = decoded ?? [];
+    const chain = decodeDelegations(redemption.permissionContext);
     expect(chain).toHaveLength(2);
 
     const [leaf, rootLink] = chain as [
@@ -234,7 +277,7 @@ describe("RealDelegationAdapter — buildRedemption (x402 PaymentPort source)", 
     // parent (authority = hash(parent)) — the true-redelegation invariant holds
     // for the server-signed portion.
     expect(rootLink.authority).toBe(ROOT_AUTHORITY);
-    expect(leaf.authority).toBe(getDelegationHashOffchain(rootLink));
+    expect(leaf.authority).toBe(hashDelegation(rootLink));
 
     // The server-signed chain roots at the Manager SA (the deferred boundary).
     expect(redemption.delegator.toLowerCase()).toBe(manager.address.toLowerCase());
@@ -275,7 +318,8 @@ describe("RealDelegationAdapter — revoke (off-chain teardown)", () => {
         buyerAddress: child.address,
         amount: 1n,
         asset: USDC,
-        payTo: "0x1111111111111111111111111111111111111111",
+        payTo: PAYTO,
+        network: NETWORK,
       }),
     ).rejects.toThrow(/no delegation held/i);
   });
@@ -298,22 +342,27 @@ const ROOT_DELEGATION_MANAGER =
   "0xdb9B1e94B5b69Df7e401DDbedE43491141047dB3" as Hex;
 
 /**
- * Build a browser-granted root → manager ERC-7715 permission wire. The
- * permission context is OPAQUE (MetaMask owns its encoding), so a test fixture is
- * just a deterministic blob keyed off the Manager address — the adapter never
- * decodes it, it redeems it verbatim. The `delegator` is the user's EOA (the
- * 7702 account the adapter under test does NOT control — exactly like the real
- * MetaMask account).
+ * Build a browser-granted root → manager ERC-7715 permission wire. The real
+ * `PermissionResponse.context` is an ABI-encoded delegation array (root EOA →
+ * Manager) — the same blob the facilitator redeems — so the fixture builds a
+ * genuine encoded delegation. The adapter feeds it to
+ * `createx402DelegationProvider`, which *decodes* it to chain a Manager→facilitator
+ * sub-hop onto it. The `delegator` is the user's EOA (the 7702 account the adapter
+ * under test does NOT control — exactly like the real MetaMask account).
  */
 function rootGrantWire(opts: {
   managerAddress: Hex;
   delegator?: Hex;
 }): { wire: RootGrantWire; rootAddress: Hex } {
-  const rootAddress = (opts.delegator ??
-    "0x1111111111111111111111111111111111111111") as Hex;
-  // A deterministic, unique opaque context per Manager (the real one is the
-  // ERC-7715 `PermissionResponse.context`).
-  const permissionsContext = keccak256(opts.managerAddress);
+  const rootAddress = (opts.delegator ?? PAYTO) as Hex;
+  // A real root → Manager delegation, ABI-encoded as the 7715 permission context.
+  const parent = createDelegation({
+    environment: getSmartAccountsEnvironment(baseSepolia.id),
+    from: rootAddress, // the user's EOA (the 7702 delegator whose USDC moves)
+    to: opts.managerAddress, // the Manager (the 7715 grantee)
+    scope: { type: "erc20TransferAmount", tokenAddress: USDC, maxAmount: 50_000_000n },
+  });
+  const permissionsContext = encodeDelegations([parent]);
   const wire: RootGrantWire = {
     delegate: opts.managerAddress,
     delegator: rootAddress,
@@ -369,7 +418,8 @@ describe("RealDelegationAdapter — Option A (browser-granted ERC-7715 root perm
         buyerAddress: manager.address,
         amount: 1n,
         asset: USDC,
-        payTo: "0x1111111111111111111111111111111111111111",
+        payTo: PAYTO,
+        network: NETWORK,
       }),
     ).rejects.toThrow(/no delegation held/i);
   });

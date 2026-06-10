@@ -15,8 +15,8 @@ import {
   Implementation,
   toMetaMaskSmartAccount,
   createDelegation,
-  getDeleGatorEnvironment,
-} from "@metamask/delegation-toolkit";
+  getSmartAccountsEnvironment,
+} from "@metamask/smart-accounts-kit";
 import { need, get, ok, fail } from "./_env.js";
 
 async function main() {
@@ -30,7 +30,7 @@ async function main() {
   const owner = privateKeyToAccount(generatePrivateKey());
   const delegate = privateKeyToAccount(generatePrivateKey());
 
-  const environment = getDeleGatorEnvironment(chainId);
+  const environment = getSmartAccountsEnvironment(chainId);
   ok(`DeleGator environment for chain ${chainId}: DelegationManager=${environment.DelegationManager}`);
 
   // Counterfactual Hybrid Smart Account owned by the throwaway EOA.

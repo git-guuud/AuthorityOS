@@ -161,6 +161,7 @@ describe("RealPaymentAdapter (x402 buyer — Option A)", () => {
       amount: 500000n,
       asset: USDC,
       payTo: PAYTO,
+      network: NETWORK,
     });
   });
 

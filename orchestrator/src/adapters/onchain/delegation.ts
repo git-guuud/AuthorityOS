@@ -40,11 +40,12 @@
 import { keccak256, type Hex, type Address as ViemAddress } from "viem";
 import {
   createDelegation,
-  getDeleGatorEnvironment,
-  type DeleGatorEnvironment,
+  getSmartAccountsEnvironment,
+  type SmartAccountsEnvironment,
   type Delegation as ToolkitDelegation,
-} from "@metamask/delegation-toolkit";
-import { encodePermissionContexts } from "@metamask/delegation-toolkit/utils";
+} from "@metamask/smart-accounts-kit";
+import { createx402DelegationProvider } from "@metamask/smart-accounts-kit/experimental";
+import { encodeDelegations } from "@metamask/smart-accounts-kit/utils";
 import type { Address, RootGrantWire } from "@authorityos/shared";
 import type {
   DelegateParams,
@@ -113,7 +114,7 @@ export interface RealDelegationConfig {
 export class RealDelegationAdapter
   implements DelegationPort, RootDelegationSink, RedemptionProvider
 {
-  private readonly environment: DeleGatorEnvironment;
+  private readonly environment: SmartAccountsEnvironment;
   /** delegationRef → the signed delegation, so `revoke` can find + discard it. */
   private readonly signed = new Map<string, SignedDelegation>();
   /**
@@ -141,7 +142,7 @@ export class RealDelegationAdapter
     private readonly keystore: AgentKeystore,
     private readonly config: RealDelegationConfig,
   ) {
-    this.environment = getDeleGatorEnvironment(config.chainId);
+    this.environment = getSmartAccountsEnvironment(config.chainId);
   }
 
   /** Parent grants scoped authority to a child (off-chain ERC-7710 signature). */
@@ -239,17 +240,22 @@ export class RealDelegationAdapter
     const parentChain = this.chainByDelegate.get(params.fromAddress.toLowerCase());
     const parentDelegation = parentChain?.[0];
 
-    const delegation = createDelegation({
+    const base = {
       environment: this.environment,
       from: params.fromAddress as ViemAddress,
       to: params.toAddress as ViemAddress,
-      ...(parentDelegation ? { parentDelegation } : {}),
       scope: {
-        type: "erc20TransferAmount",
+        type: "erc20TransferAmount" as const,
         tokenAddress: this.config.tokenAddress as ViemAddress,
         maxAmount: BigInt(params.budgetCap),
       },
-    });
+    };
+    // Branch explicitly: `createDelegation`'s options are a discriminated union
+    // (scope-only ROOT_AUTHORITY grant vs. a `parentDelegation`-chained subset), so
+    // a conditional spread of `parentDelegation` doesn't narrow cleanly.
+    const delegation = parentDelegation
+      ? createDelegation({ ...base, parentDelegation })
+      : createDelegation(base);
     const signature = await delegator.signDelegation({ delegation });
     const signedDelegation: SignedDelegation = { ...delegation, signature };
 
@@ -352,16 +358,54 @@ export class RealDelegationAdapter
    * USDC (myTasks.md); the encoding itself is real toolkit output.
    */
   async buildRedemption(ctx: RedemptionContext): Promise<DelegationRedemption> {
-    // Single-hop proof: when the buyer is the Manager (the ERC-7715 grantee),
-    // redeem the browser-granted permission directly — its context is already the
-    // exact blob the facilitator settles, and the delegator is the user's EOA
-    // (the 7702 account) whose USDC moves. No re-encoding on our side.
+    // Single-hop proof: the buyer is the Manager (the ERC-7715 grantee). The
+    // browser-granted root permission delegates root EOA → Manager, but the x402
+    // facilitator — not the Manager — is the account that submits the on-chain
+    // `redeemDelegations`. ERC-7710 requires the *leaf delegate* to be the
+    // redeemer, so we cannot hand the 7715 context over verbatim (the facilitator
+    // isn't its delegate → the redemption reverts; see STATUS session 4).
+    //
+    // Instead we chain a Manager → facilitator sub-hop onto the 7715 root, via the
+    // smart-accounts-kit `createx402DelegationProvider`: it mints an open
+    // delegation FROM the Manager (the 7715 grant's delegate), constrains its
+    // redeemer to the seller's advertised facilitator addresses, signs it as the
+    // Manager Smart Account, then `encodeDelegations([childHop, ...rootChain])` —
+    // so the facilitator becomes the leaf delegate while authority still traces
+    // back through the 7715 context to the user's EOA, whose USDC moves.
     const rootGrant = this.rootGrantByDelegate.get(ctx.buyerAddress.toLowerCase());
     if (rootGrant) {
+      const managerAccount = this.keystore.get(rootGrant.delegate);
+      if (!managerAccount) {
+        throw new Error(
+          `[delegation] no Manager signer for ERC-7715 grantee ${rootGrant.delegate}; ` +
+            `cannot build the Manager→facilitator redeemer sub-hop`,
+        );
+      }
+      const provider = createx402DelegationProvider({
+        account: managerAccount,
+        parentPermissionContext: rootGrant.permissionsContext,
+        // The facilitator submits the settle tx, so the sub-hop's redeemer MUST be
+        // constrained to one of the seller's facilitator addresses (Option A).
+        redeemers: {
+          requireRedeemers: true,
+          addresses: ctx.facilitatorAddresses ?? [],
+        },
+      });
+      const payload = await provider({
+        scheme: "exact",
+        network: ctx.network,
+        asset: ctx.asset,
+        amount: ctx.amount.toString(),
+        payTo: ctx.payTo,
+        maxTimeoutSeconds: 300,
+        extra: ctx.facilitatorAddresses
+          ? { facilitatorAddresses: ctx.facilitatorAddresses }
+          : undefined,
+      });
       return {
-        delegationManager: rootGrant.delegationManager,
-        permissionContext: rootGrant.permissionsContext,
-        delegator: rootGrant.delegator as Hex,
+        delegationManager: payload.delegationManager,
+        permissionContext: payload.permissionContext,
+        delegator: payload.delegator,
       };
     }
 
@@ -372,12 +416,7 @@ export class RealDelegationAdapter
           `cannot redeem an x402 payment (agent was never delegated to)`,
       );
     }
-    const [permissionContext] = encodePermissionContexts([chain]);
-    if (!permissionContext) {
-      throw new Error(
-        `[delegation] failed to encode permission context for ${ctx.buyerAddress}`,
-      );
-    }
+    const permissionContext = encodeDelegations(chain);
     // The last link is the ROOT_AUTHORITY grant; its delegator is the root Smart
     // Account whose funds the redemption draws on.
     const root = chain[chain.length - 1]!;

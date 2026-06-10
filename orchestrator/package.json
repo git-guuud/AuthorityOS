@@ -19,7 +19,7 @@
   },
   "dependencies": {
     "@authorityos/shared": "workspace:*",
-    "@metamask/delegation-toolkit": "^0.13.0",
+    "@metamask/smart-accounts-kit": "^1.6.0",
     "@metamask/x402": "^0.2.0",
     "@x402/core": "^2.14.0",
     "@x402/evm": "^2.14.0",

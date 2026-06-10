@@ -3,9 +3,9 @@ import { createPublicClient, http, isAddress, getAddress, type Hex, type PublicC
 import { baseSepolia } from "viem/chains";
 import {
   createDelegation,
-  getDeleGatorEnvironment,
+  getSmartAccountsEnvironment,
   ROOT_AUTHORITY,
-} from "@metamask/delegation-toolkit";
+} from "@metamask/smart-accounts-kit";
 import { AgentKeystore } from "./keystore.js";
 import { RealIdentityAdapter } from "./identity.js";
 
@@ -64,7 +64,7 @@ describe("AgentKeystore", () => {
     // retained account is a working signer — this is what an EOA could NOT do
     // redemption-safely (no contract code → isValidSignature reverts).
     const delegation = createDelegation({
-      environment: getDeleGatorEnvironment(baseSepolia.id),
+      environment: getSmartAccountsEnvironment(baseSepolia.id),
       from: agent.address,
       to: sub.address,
       scope: { type: "erc20TransferAmount", tokenAddress: USDC, maxAmount: 20_000_000n },

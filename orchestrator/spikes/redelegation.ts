@@ -20,9 +20,9 @@ import {
   toMetaMaskSmartAccount,
   createDelegation,
   signDelegation,
-  getDeleGatorEnvironment,
+  getSmartAccountsEnvironment,
   ROOT_AUTHORITY,
-} from "@metamask/delegation-toolkit";
+} from "@metamask/smart-accounts-kit";
 import { need, get, ok, fail } from "./_env.js";
 
 const SALT = (n: bigint) => `0x${n.toString(16).padStart(64, "0")}` as Hex;
@@ -32,7 +32,7 @@ async function main() {
   const chainId = Number(get("CHAIN_ID", "84532"));
   const usdc = need("PAYMENT_TOKEN_ADDRESS") as Hex;
   const client = createPublicClient({ chain: baseSepolia, transport: http(rpcUrl) });
-  const environment = getDeleGatorEnvironment(chainId);
+  const environment = getSmartAccountsEnvironment(chainId);
 
   const sa = async (ownerPk: Hex, salt: bigint) =>
     toMetaMaskSmartAccount({

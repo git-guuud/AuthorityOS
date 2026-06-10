@@ -65,6 +65,16 @@ export interface RedemptionContext {
   asset: Address;
   /** Seller address the payment settles to. */
   payTo: Address;
+  /** CAIP-2 network the 402 challenge is on, e.g. "eip155:84532". */
+  network: string;
+  /**
+   * The facilitator addresses the seller advertises in the 402 challenge
+   * (`extra.facilitatorAddresses`). The redeemer of an ERC-7710 chain is the x402
+   * facilitator, which is NOT the delegate — so a Manager→facilitator sub-hop must
+   * constrain its redeemer to one of these (see the real DelegationPort's
+   * `buildRedemption`). Absent on schemes that don't carry them.
+   */
+  facilitatorAddresses?: Address[];
 }
 
 /**
@@ -118,6 +128,8 @@ export class RealPaymentAdapter implements PaymentPort {
           amount: BigInt(requirements.amount),
           asset: requirements.asset as Address,
           payTo: requirements.payTo as Address,
+          network: requirements.network,
+          facilitatorAddresses: extractFacilitatorAddresses(requirements.extra),
         }),
     });
     const client = new x402Client().register(
@@ -189,4 +201,20 @@ export class RealPaymentAdapter implements PaymentPort {
       },
     };
   }
+}
+
+/**
+ * Pull the seller's advertised facilitator addresses out of a 402 challenge's
+ * `extra`. The erc7710 challenge carries them as `extra.facilitatorAddresses`
+ * (the addresses the facilitator settles from); the redemption source needs them
+ * to scope the Manager→facilitator sub-hop's redeemer. Returns undefined when the
+ * scheme doesn't advertise any (the redemption then falls back to its own logic).
+ */
+function extractFacilitatorAddresses(
+  extra: Record<string, unknown> | undefined,
+): Address[] | undefined {
+  const raw = extra?.facilitatorAddresses;
+  if (!Array.isArray(raw)) return undefined;
+  const addresses = raw.filter((a): a is Address => typeof a === "string");
+  return addresses.length > 0 ? addresses : undefined;
 }
