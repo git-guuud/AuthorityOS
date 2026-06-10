@@ -1,7 +1,41 @@
 import { config as loadEnv } from "dotenv";
 import { fileURLToPath } from "node:url";
 import { dirname, resolve } from "node:path";
+import {
+  HTTPFacilitatorClient,
+  type FacilitatorClient,
+} from "@x402/core/server";
 import { createCapabilityApp } from "./app.js";
+
+/**
+ * TEMPORARY DIAGNOSTIC wrapper — logs the facilitator's verify/settle inputs and
+ * (crucially) its structured rejection reason, which the bare 402 the buyer sees
+ * hides. Remove once the live erc7710 settle is understood.
+ */
+function loggingFacilitator(inner: FacilitatorClient): FacilitatorClient {
+  return {
+    async getSupported() {
+      return inner.getSupported();
+    },
+    async verify(payload, requirements) {
+      const res = await inner.verify(payload, requirements);
+      console.log("[facilitator.verify] payload:", JSON.stringify(payload));
+      console.log("[facilitator.verify] requirements:", JSON.stringify(requirements));
+      console.log("[facilitator.verify] RESULT:", JSON.stringify(res));
+      return res;
+    },
+    async settle(payload, requirements) {
+      try {
+        const res = await inner.settle(payload, requirements);
+        console.log("[facilitator.settle] RESULT:", JSON.stringify(res));
+        return res;
+      } catch (e) {
+        console.log("[facilitator.settle] THREW:", e instanceof Error ? e.message : e);
+        throw e;
+      }
+    },
+  };
+}
 
 // Load the repo-root .env (single source of truth from myTasks.md).
 const here = dirname(fileURLToPath(import.meta.url));
@@ -30,6 +64,9 @@ const app = createCapabilityApp({
   facilitatorUrl,
   network,
   syncFacilitatorOnStart: true,
+  facilitatorClient: loggingFacilitator(
+    new HTTPFacilitatorClient({ url: facilitatorUrl }),
+  ),
 });
 
 app.listen(PORT, () => {

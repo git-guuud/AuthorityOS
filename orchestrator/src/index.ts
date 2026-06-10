@@ -15,11 +15,37 @@ config({ path: resolve(_envDir, "../../.env") });
 import type { AgentIdentity } from "./ports/index.js";
 import { store } from "./store.js";
 import { createPorts, isRootDelegationSink } from "./adapters/index.js";
+import {
+  capabilityEndpoint,
+  defaultCapabilitiesBaseUrl,
+} from "./adapters/reasoning/index.js";
 import { OrchestrationEngine, SequentialIds, SystemClock } from "./engine/index.js";
+import type { RunMissionOptions } from "./engine/index.js";
 
 const PORT = Number(process.env.ORCHESTRATOR_PORT ?? 4000);
 const CHAIN_ID = Number(process.env.CHAIN_ID ?? 84532);
 const PAYMENT_TOKEN_ADDRESS = process.env.PAYMENT_TOKEN_ADDRESS ?? "";
+
+/**
+ * Single-hop x402 settle proof (STATUS.md step 3). When SINGLE_HOP_PROOF=1 the
+ * engine collapses every mission to root → Manager → one buy → dissolve, with the
+ * Manager as the sole buyer, so the redemption chain is exactly the browser-granted
+ * ERC-7715 root permission (the account model the facilitator accepts). The Manager
+ * buys the seller's premium trend-data feed ($0.50). Off by default — the normal
+ * multi-agent lifecycle is unchanged.
+ */
+const SINGLE_HOP_PROOF = process.env.SINGLE_HOP_PROOF === "1";
+const PROOF_CAPABILITY_NAME = "Premium Trend Data Feed";
+function singleHopProofOptions(): Pick<RunMissionOptions, "singleHopProof"> {
+  if (!SINGLE_HOP_PROOF) return {};
+  return {
+    singleHopProof: {
+      name: PROOF_CAPABILITY_NAME,
+      endpoint: capabilityEndpoint(defaultCapabilitiesBaseUrl(), PROOF_CAPABILITY_NAME),
+      price: "500000", // $0.50 USDC (6dp) — the seller's trend-data price
+    },
+  };
+}
 
 // Ports wired via createPorts(): the ReasoningPort is REAL (Venice, when
 // VENICE_API_KEY / REASONING_PROVIDER=venice is set); the on-chain ports are
@@ -150,7 +176,7 @@ app.post("/missions", async (req, res) => {
     pendingRuns.set(mission.id, { mission, managerIdentity });
   } else {
     // Mock path: fire-and-forget the lifecycle now; progress streams over SSE.
-    void engine.runMission(mission, { managerIdentity });
+    void engine.runMission(mission, { managerIdentity, ...singleHopProofOptions() });
   }
 
   res.status(201).json({ mission, rootDelegation });
@@ -201,7 +227,7 @@ app.post("/missions/:id/root-delegation", (req, res) => {
 
   // Now run the lifecycle, reusing the pre-minted Manager identity; progress
   // streams over SSE (/events).
-  void engine.runMission(mission, { managerIdentity });
+  void engine.runMission(mission, { managerIdentity, ...singleHopProofOptions() });
 
   res.status(202).json({ ok: true, delegationRef });
 });

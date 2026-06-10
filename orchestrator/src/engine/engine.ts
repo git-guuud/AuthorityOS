@@ -45,6 +45,16 @@ import type {
 export interface RunMissionOptions {
   /** Reuse this Manager identity instead of minting a fresh one mid-run. */
   managerIdentity?: AgentIdentity;
+  /**
+   * Single-hop x402 settle proof (SINGLE_HOP_PROOF=1). Collapses the lifecycle to
+   * just root → Manager: the Manager is the *sole buyer*, so the redemption chain
+   * is exactly the browser-granted ERC-7715 root permission — no intermediate
+   * agent Smart Accounts that aren't yet valid ERC-7710 signers. The Manager buys
+   * this one capability, then the institution dissolves. The normal multi-agent
+   * flow is left untouched (this is purely additive, gated by its presence). See
+   * STATUS.md step 3 / the ERC-7715 pivot continuation plan.
+   */
+  singleHopProof?: { name: string; endpoint: string; price: TokenAmount };
 }
 
 export interface EngineDeps {
@@ -105,6 +115,11 @@ export class OrchestrationEngine {
     state: MissionState,
     opts: RunMissionOptions,
   ): Promise<void> {
+    if (opts.singleHopProof) {
+      await this.executeSingleHopProof(state, opts, opts.singleHopProof);
+      return;
+    }
+
     const { ports, clock } = this.deps;
     const mission = state.mission;
 
@@ -171,6 +186,64 @@ export class OrchestrationEngine {
     }
 
     // Mission done → dissolve the institution back to the root account.
+    await clock.sleep(400);
+    this.setMissionStatus(state, "dissolving");
+    await this.dissolve(state);
+
+    this.setMissionStatus(state, "completed");
+  }
+
+  /**
+   * Single-hop proof lifecycle (SINGLE_HOP_PROOF=1): root → Manager → one x402
+   * buy → dissolve. The Manager is the buyer, so the redemption chain is exactly
+   * the browser-granted ERC-7715 root permission (the only edge proven to satisfy
+   * the facilitator's EIP-7702 requirement). No specialists / sub-agents are
+   * minted — intermediate agent SAs aren't yet valid ERC-7710 signers (the
+   * deferred multi-hop step). This bypasses the ReasoningPort so the proof is
+   * deterministic and depends only on the on-chain settle.
+   */
+  private async executeSingleHopProof(
+    state: MissionState,
+    opts: RunMissionOptions,
+    capability: { name: string; endpoint: string; price: TokenAmount },
+  ): Promise<void> {
+    const { clock } = this.deps;
+    const mission = state.mission;
+
+    const root = this.addAgent(state, {
+      kind: "root",
+      role: "Smart Account",
+      status: "active",
+      address: mission.rootAccount,
+      parentId: null,
+      budget: makeBudget(mission.budget),
+    });
+
+    await clock.sleep(400);
+    this.setMissionStatus(state, "planning");
+
+    // Delegate the full mission budget to the Manager — the ERC-7715 grantee and,
+    // for this proof, the sole buyer. Reuse the pre-minted identity (Option A) so
+    // the browser-signed grant's delegate matches.
+    const manager = await this.createAgent(state, {
+      parent: root,
+      kind: "manager",
+      role: "Manager Agent",
+      budgetCap: mission.budget,
+      caveats: [
+        { type: "budget-cap", description: "Total mission budget", value: mission.budget },
+      ],
+      identity: opts.managerIdentity,
+    });
+
+    await clock.sleep(400);
+    this.setMissionStatus(state, "executing");
+
+    // The Manager itself buys one capability, redeeming the root → Manager grant
+    // against the x402 seller — the single hop we're proving settles.
+    await this.buyCapability(state, manager, capability);
+    this.updateAgent(state, manager.id, { status: "idle" });
+
     await clock.sleep(400);
     this.setMissionStatus(state, "dissolving");
     await this.dissolve(state);

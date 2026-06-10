@@ -342,4 +342,54 @@ describe("OrchestrationEngine (mock ports)", () => {
       expect(s.address).not.toBe(PRE_MINTED);
     }
   });
+
+  it("single-hop proof: root → Manager → one buy → dissolve, no specialists", async () => {
+    const { store, engine, log } = setup();
+    const mission = newMission();
+    store.create(mission);
+
+    const PRE_MINTED = "0xMANAGERaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    await engine.runMission(mission, {
+      managerIdentity: { address: PRE_MINTED },
+      singleHopProof: {
+        name: "Premium Trend Data Feed",
+        endpoint: "http://localhost:4402/capabilities/trend-data",
+        price: "500000",
+      },
+    });
+
+    const snap = store.snapshot(mission.id)!;
+    expect(snap.mission.status).toBe("completed");
+
+    // Only the root Smart Account and the Manager exist — no specialists/sub-agents,
+    // so the redemption chain is exactly root → Manager (the ERC-7715 grant).
+    expect(snap.agents.map((a) => a.role).sort()).toEqual(["Manager Agent", "Smart Account"]);
+    expect(snap.agents.some((a) => a.kind === "specialist")).toBe(false);
+
+    // Exactly one delegation: root → Manager. The Manager reuses the pre-minted
+    // (browser-granted) identity so the signed root grant's delegate matches.
+    expect(snap.delegations).toHaveLength(1);
+    const manager = snap.agents.find((a) => a.kind === "manager")!;
+    expect(manager.address).toBe(PRE_MINTED);
+    const root = snap.agents.find((a) => a.kind === "root")!;
+    expect(snap.delegations[0]!.fromAgentId).toBe(root.id);
+    expect(snap.delegations[0]!.toAgentId).toBe(manager.id);
+
+    // The Manager itself bought the one capability (it is the buyer).
+    expect(snap.capabilities).toHaveLength(1);
+    expect(snap.capabilities[0]!.status).toBe("acquired");
+    expect(snap.capabilities[0]!.ownerAgentId).toBe(manager.id);
+    expect(snap.capabilities[0]!.name).toBe("Premium Trend Data Feed");
+    expect(snap.agents.find((a) => a.id === manager.id)!.budget.spent).toBe("500000");
+
+    // The reasoning brain is bypassed — no plan was requested for the proof.
+    expect(log.some((e) => e.type === "agent.spawned")).toBe(true);
+
+    // Lifecycle still runs the full status arc and dissolves the one delegation.
+    const statuses = log
+      .filter((e) => e.type === "mission.updated")
+      .map((e) => (e.payload as Mission).status);
+    expect(statuses).toEqual(["planning", "executing", "dissolving", "completed"]);
+    expect(snap.delegations[0]!.status).toBe("revoked");
+  });
 });
