@@ -22,7 +22,7 @@
  */
 
 import type { Account, Chain, Transport, WalletClient, Hex } from "viem";
-import { erc7715ProviderActions } from "@metamask/delegation-toolkit/experimental";
+import { erc7715ProviderActions } from "@metamask/smart-accounts-kit/actions";
 import type { Address, RootGrantWire } from "@authorityos/shared";
 
 /** Default permission validity window: 1 day (seconds). */
@@ -32,20 +32,23 @@ const DEFAULT_PERIOD_SECONDS = 365 * 24 * 60 * 60;
 
 /**
  * The subset of an ERC-7715 `PermissionResponse` we read. Kept structural so the
- * mapper is unit-testable without constructing the toolkit's full union type.
+ * mapper is unit-testable without constructing the kit's full union type. Field
+ * names track `@metamask/smart-accounts-kit` 1.x (7715-permission-types ≥0.7):
+ * `delegationManager` is now top-level (was `signerMeta.delegationManager`) and
+ * `dependencies` replaces `dependencyInfo`.
  */
 export interface Erc7715PermissionResponse {
   /** The opaque, already-encoded permission context the facilitator redeems. */
   context?: Hex;
   /** 7702 account dependency info (factory/factoryData) for the upgraded account. */
-  dependencyInfo?: Array<{ factory: Hex; factoryData: Hex }>;
-  /** Where the DelegationManager address comes back. */
-  signerMeta?: { delegationManager?: Hex };
+  dependencies?: Array<{ factory: Hex; factoryData: Hex }>;
+  /** The DelegationManager the permission redeems through (top-level in 7715 ≥0.7). */
+  delegationManager?: Hex;
 }
 
 /**
  * Map an ERC-7715 permission response to the orchestrator wire form. The Manager
- * is the delegate (the permission's `signer`); the delegator is the user's EOA
+ * is the delegate (the permission's `to`); the delegator is the user's EOA
  * (which MetaMask upgraded to a 7702 account and whose USDC will move).
  */
 export function toRootGrantWire(
@@ -54,19 +57,19 @@ export function toRootGrantWire(
   delegator: Address,
 ): RootGrantWire {
   const permissionsContext = response.context;
-  const delegationManager = response.signerMeta?.delegationManager;
+  const delegationManager = response.delegationManager;
   if (!permissionsContext) {
     throw new Error("ERC-7715 grant returned no permission context");
   }
   if (!delegationManager) {
-    throw new Error("ERC-7715 grant returned no delegationManager in signerMeta");
+    throw new Error("ERC-7715 grant returned no delegationManager");
   }
   return {
     delegate,
     delegator,
     permissionsContext,
     delegationManager,
-    accountMetadata: response.dependencyInfo?.map((d) => ({
+    accountMetadata: response.dependencies?.map((d) => ({
       factory: d.factory,
       factoryData: d.factoryData,
     })),
@@ -99,12 +102,14 @@ export async function requestRootGrant(opts: {
   const [response] = await provider.requestExecutionPermissions([
     {
       chainId: opts.chainId,
-      // The Manager Smart Account is the grantee that may redeem the spend.
-      signer: opts.managerAddress,
+      // The Manager Smart Account is the grantee that may redeem the spend
+      // (`to` replaced the old `signer` field in 7715-permission-types ≥0.7).
+      to: opts.managerAddress,
       expiry: now + (opts.expirySeconds ?? DEFAULT_EXPIRY_SECONDS),
-      isAdjustmentAllowed: true,
       permission: {
         type: "erc20-token-periodic",
+        // `isAdjustmentAllowed` now lives inside the permission (was top-level).
+        isAdjustmentAllowed: true,
         data: {
           tokenAddress: opts.tokenAddress,
           periodAmount: BigInt(opts.budgetCap),

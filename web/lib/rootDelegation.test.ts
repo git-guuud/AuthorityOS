@@ -18,8 +18,8 @@ describe("toRootGrantWire", () => {
   it("maps an ERC-7715 permission response to the wire form", () => {
     const response: Erc7715PermissionResponse = {
       context: CONTEXT,
-      signerMeta: { delegationManager: DELEGATION_MANAGER },
-      dependencyInfo: [{ factory: "0xfac7", factoryData: "0xdeadbeef" }],
+      delegationManager: DELEGATION_MANAGER,
+      dependencies: [{ factory: "0xfac7", factoryData: "0xdeadbeef" }],
     };
 
     const wire = toRootGrantWire(response, MANAGER, USER_EOA);
@@ -36,7 +36,7 @@ describe("toRootGrantWire", () => {
   it("throws when the grant carries no permission context", () => {
     expect(() =>
       toRootGrantWire(
-        { signerMeta: { delegationManager: DELEGATION_MANAGER } },
+        { delegationManager: DELEGATION_MANAGER },
         MANAGER,
         USER_EOA,
       ),
@@ -57,11 +57,11 @@ describe("requestRootGrant", () => {
    */
   type PermissionRequestParam = {
     chainId: number;
-    signer: string;
-    isAdjustmentAllowed: boolean;
+    to: string;
     expiry: number;
     permission: {
       type: string;
+      isAdjustmentAllowed: boolean;
       data: {
         tokenAddress: string;
         periodAmount: bigint;
@@ -87,7 +87,7 @@ describe("requestRootGrant", () => {
   it("requests an erc20-token-periodic permission scoped to the Manager and maps the result", async () => {
     const { walletClient, requestExecutionPermissions } = makeWalletClient({
       context: CONTEXT,
-      signerMeta: { delegationManager: DELEGATION_MANAGER },
+      delegationManager: DELEGATION_MANAGER,
     });
 
     const wire = await requestRootGrant({
@@ -111,8 +111,8 @@ describe("requestRootGrant", () => {
     expect(params).toHaveLength(1);
     const req = params[0];
     expect(req.chainId).toBe(84532);
-    expect(req.signer).toBe(MANAGER);
-    expect(req.isAdjustmentAllowed).toBe(true);
+    expect(req.to).toBe(MANAGER);
+    expect(req.permission.isAdjustmentAllowed).toBe(true);
     expect(req.permission.type).toBe("erc20-token-periodic");
     expect(req.permission.data.tokenAddress).toBe(USDC);
     expect(req.permission.data.periodAmount).toBe(50000000n);
