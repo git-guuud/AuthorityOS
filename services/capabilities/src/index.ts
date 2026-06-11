@@ -2,6 +2,7 @@ import { config as loadEnv } from "dotenv";
 import { fileURLToPath } from "node:url";
 import { dirname, resolve } from "node:path";
 import { createCapabilityApp } from "./app.js";
+import { createDataSources } from "./live.js";
 
 // Load the repo-root .env (single source of truth from myTasks.md).
 const here = dirname(fileURLToPath(import.meta.url));
@@ -28,11 +29,18 @@ const payTo =
   process.env.SELLER_ADDRESS?.trim() ||
   "0x000000000000000000000000000000000000dEaD";
 
+// Live upstream data sources (CoinGecko / DefiLlama) behind the paywall.
+const dataSources = createDataSources({
+  timeoutMs: Number(process.env.CAPABILITIES_UPSTREAM_TIMEOUT_MS ?? 8_000),
+  freshTtlMs: Number(process.env.CAPABILITIES_CACHE_TTL_MS ?? 60_000),
+});
+
 const app = createCapabilityApp({
   payTo,
   facilitatorUrl,
   network,
   syncFacilitatorOnStart: true,
+  dataSources,
   // Defaults to a real HTTPFacilitatorClient({ url: facilitatorUrl }); the live
   // erc7710 settle (single- and multi-hop) is proven, so the temporary
   // verify/settle logging wrapper that lived here has been removed.
@@ -41,4 +49,14 @@ const app = createCapabilityApp({
 app.listen(PORT, () => {
   console.log(`[capabilities] x402 seller on http://localhost:${PORT} (${network})`);
   console.log(`[capabilities] payTo=${payTo} facilitator=${facilitatorUrl}`);
+  // Warm every capability's cache so the stale-fallback exists before the
+  // first paid request — an upstream outage then degrades, never 502s.
+  for (const [id, source] of dataSources) {
+    void source
+      .get()
+      .then(() => console.log(`[capabilities] live data warmed: ${id}`))
+      .catch((err) =>
+        console.warn(`[capabilities] live data warm-up failed for ${id}:`, err?.message ?? err),
+      );
+  }
 });

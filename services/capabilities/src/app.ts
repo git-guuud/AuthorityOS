@@ -7,7 +7,12 @@ import {
   type FacilitatorClient,
   type RoutesConfig,
 } from "@x402/core/server";
-import { CAPABILITIES } from "./canned.js";
+import {
+  CAPABILITIES,
+  createDataSources,
+  type CapabilityDataSource,
+  type DataSourceOptions,
+} from "./live.js";
 
 /** CAIP-2 network id, e.g. `eip155:84532`. */
 type Network = `${string}:${string}`;
@@ -32,6 +37,13 @@ export interface CapabilityServerConfig {
    * leaves this undefined → a real {@link HTTPFacilitatorClient}.
    */
   facilitatorClient?: FacilitatorClient;
+  /**
+   * Pre-built live data sources (one per capability id) — lets the boot script
+   * warm the cache and tests inject a fake fetch. Defaults to real sources.
+   */
+  dataSources?: Map<string, CapabilityDataSource>;
+  /** Options for the default data sources when `dataSources` isn't given. */
+  dataSourceOptions?: DataSourceOptions;
 }
 
 /**
@@ -51,6 +63,7 @@ export interface CapabilityServerConfig {
 export function createCapabilityApp(config: CapabilityServerConfig): Express {
   const { payTo, facilitatorUrl, syncFacilitatorOnStart = true } = config;
   const network = config.network as Network;
+  const dataSources = config.dataSources ?? createDataSources(config.dataSourceOptions);
 
   const facilitator =
     config.facilitatorClient ?? new HTTPFacilitatorClient({ url: facilitatorUrl });
@@ -101,8 +114,24 @@ export function createCapabilityApp(config: CapabilityServerConfig): Express {
   // requirements when X-PAYMENT is missing/invalid, and settles on success.
   app.use(paymentMiddleware(routes, resourceServer, undefined, undefined, syncFacilitatorOnStart));
 
+  // The handler runs only after the middleware settled the payment, so a
+  // bare upstream failure here would break a PAID request — the data source
+  // falls back to its last good snapshot (labeled `stale: true`); only an
+  // upstream that has NEVER answered reaches the 502 below.
   for (const cap of CAPABILITIES) {
-    app.get(cap.route, (_req, res) => res.json(cap.data));
+    const source = dataSources.get(cap.id);
+    if (!source) throw new Error(`no data source for capability ${cap.id}`);
+    app.get(cap.route, async (_req, res) => {
+      try {
+        res.json(await source.get());
+      } catch (err) {
+        console.error(`[capabilities] live fetch failed for ${cap.id} (no cache):`, err);
+        res.status(502).json({
+          error: "upstream data source unavailable and no cached snapshot exists yet",
+          capability: cap.id,
+        });
+      }
+    });
   }
 
   return app;

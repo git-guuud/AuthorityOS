@@ -72,7 +72,7 @@ export function defaultCapabilitiesBaseUrl(): string {
  * Map a model-named capability onto one of the seller's real paywalled routes.
  *
  * The brain names capabilities freely ("Premium NFT Market Data Feed"); the
- * seller sells a small fixed menu (see services/capabilities/canned.ts). We
+ * seller sells a small fixed menu (see services/capabilities/src/live.ts). We
  * resolve onto that menu so the buyer always lands on a real 402: analytics-
  * flavoured asks → the analytics feed, everything else → the premium trend-data
  * feed (the demo's primary path). This is the brain's client-side view of the

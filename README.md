@@ -14,9 +14,9 @@ the chain, and the agents themselves never hold a cent. The whole thing renders 
 > _give software a capped, revocable, on-chain spending mandate, and it can pay for
 > services without ever custodying your funds — every spend provable and bounded by
 > the chain itself, not by trusting the agent's code._ The on-chain authority and
-> payment mechanics are **real**; the agents' "work product" (the data each paid API
-> returns) is **canned** — see [What's real vs. what's canned](#whats-real-vs-whats-canned).
-> This is a faithful proof of the authority/payment primitive, not a content engine.
+> payment mechanics are **real**, and so is the work product: each paid endpoint
+> proxies a **live public market API** (CoinGecko, DefiLlama) at request time —
+> see [What's real vs. what's mocked](#whats-real-vs-whats-mocked).
 
 See [`design.md`](./design.md) for the original vision and [`STATUS.md`](./STATUS.md)
 for the detailed build log.
@@ -261,7 +261,7 @@ Each port is independently swappable mock ↔ real. Real delegation implies real
   block-explorer-verifiable. Both the single-hop proof and the multi-agent flow are
   proven end to end.
 
-## What's real vs. what's canned
+## What's real vs. what's mocked
 
 Per the project's discipline, the line is drawn explicitly:
 
@@ -269,11 +269,15 @@ Per the project's discipline, the line is drawn explicitly:
   parent-chaining, the off-chain revocation teardown, the EIP-7702 agent upgrades, the
   x402 402-challenge + redemption transport, and the facilitator-settled on-chain USDC
   transfer. Venice planning is a real LLM call.
-- **Canned:** the capability _work product_ — the JSON each paid endpoint returns
-  (`services/capabilities/src/canned.ts`) is fixed-but-plausible, and the agents'
-  `report-done` summaries aren't surfaced. The demo's value is the _authority and payment
-  mechanics_, not the data the agents nominally fetch.
+- **Real (live data):** the capability _work product_ — each paid endpoint
+  (`services/capabilities/src/live.ts`) proxies a live, free, keyless public API at
+  request time (CoinGecko top-asset momentum for the trend feed; DefiLlama TVL +
+  growth for the analytics), so a paid request returns numbers that change with the
+  actual market. If an upstream fails mid-demo, the route serves its last good
+  snapshot **explicitly labeled `stale: true`** — never silently fabricated data.
 - **Mocked (default):** every port runs against a deterministic stub until you set its
   `*_PROVIDER=real`. Mocked transactions render a visible "mocked" badge in the UI.
+  The agents' `report-done` summaries aren't yet surfaced as an artifact (that's the
+  next sprint task).
 
 Anything still mocked is flagged in code and in [`STATUS.md`](./STATUS.md).

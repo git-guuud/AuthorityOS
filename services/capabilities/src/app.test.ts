@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { AddressInfo } from "node:net";
 import type { Server } from "node:http";
 import { createCapabilityApp } from "./app.js";
-import { CAPABILITIES } from "./canned.js";
+import { CAPABILITIES, createDataSources } from "./live.js";
 
 const PAYTO = "0x1111111111111111111111111111111111111111";
 const NETWORK = "eip155:84532";
@@ -54,6 +54,14 @@ beforeAll(async () => {
     facilitatorUrl: "https://x402.org/facilitator",
     network: NETWORK,
     facilitatorClient: stubFacilitator,
+    // Live-upstream fetches never run in these tests (every request stops at
+    // the 402 challenge), but inject a failing fetch so an accidental paid
+    // path can't silently hit the real internet from the suite.
+    dataSources: createDataSources({
+      fetchImpl: (async () => {
+        throw new Error("no network in tests");
+      }) as typeof fetch,
+    }),
   });
   await new Promise<void>((resolve) => {
     server = app.listen(0, resolve);
