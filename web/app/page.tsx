@@ -36,6 +36,7 @@ export default function Home() {
     capabilities,
     transactions,
     lastSpend,
+    lastFailure,
     report,
     reportStatus,
     connected,
@@ -105,11 +106,13 @@ export default function Home() {
         />
         <section className="relative min-w-0 flex-1">
           <AuthorityGraph
+            missionId={missionId}
             agents={agents}
             delegations={delegations}
             capabilities={capabilities}
             transactions={transactions}
             lastSpend={lastSpend}
+            lastFailure={lastFailure}
           />
           <Timeline events={timeline} />
           {artifactAvailable && artifactHidden && (

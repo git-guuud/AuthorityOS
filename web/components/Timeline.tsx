@@ -75,7 +75,14 @@ function describe(
     case "capability.acquired":
       return { tone: "active", title: `Acquired ${event.payload.name}`, detail: usdc(event.payload.price) };
     case "capability.failed":
-      return { tone: "revoke", title: `Blocked ${event.payload.name}`, detail: "over budget cap" };
+      return {
+        tone: "revoke",
+        title: `Blocked ${event.payload.name}`,
+        detail:
+          event.payload.failure?.code === "authority-revoked"
+            ? "authority revoked — grant discarded"
+            : "over the delegation's budget-cap caveat",
+      };
     case "budget.spent":
       return { tone: "spend", title: `Spent ${usdc(event.payload.amount)}`, detail: event.payload.reason };
     case "report.synthesizing":

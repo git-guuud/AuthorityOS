@@ -245,6 +245,7 @@ Each port is independently swappable mock ↔ real. Real delegation implies real
 | Delegation graph     | ERC-7710 via `@metamask/smart-accounts-kit` | `DELEGATION_PROVIDER=real` |
 | Capability purchases | x402 (`@metamask/x402` + `@x402/core`) | `PAYMENT_PROVIDER=real`  |
 | Single-hop settle    | Manager-as-buyer redemption proof      | `SINGLE_HOP_PROOF=1`     |
+| Rogue-agent beat     | Over-cap buy blocked by caveat; fire mid-mission | `ROGUE_BEAT=1`  |
 
 ---
 

@@ -58,6 +58,7 @@ function capability(
     endpoint: "http://seller.test/capabilities/trend-data",
     price: "500000",
     status: "acquired",
+    failure: null,
     paymentTxId: null,
     createdAt: AT,
     ...p,

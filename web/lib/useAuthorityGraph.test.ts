@@ -86,6 +86,7 @@ function capability(p: Partial<Capability> & Pick<Capability, "id">): Capability
     endpoint: "https://x402.mock/trends",
     price: "4500000",
     status: "purchasing",
+    failure: null,
     paymentTxId: null,
     createdAt: AT,
     ...p,
@@ -284,6 +285,62 @@ describe("reduceAuthorityEvent", () => {
       s = reduce(s, event("budget.spent", { agentId: "a2", amount: "200", reason: "r2" }, 9));
       expect(s.lastSpend?.seq).toBe(9);
       expect(s.lastSpend?.agentId).toBe("a2");
+    });
+  });
+
+  describe("capability.failed → failure pulse", () => {
+    it("records lastFailure (owner, capability, code) alongside the failed capability", () => {
+      const failed = capability({
+        id: "c9",
+        ownerAgentId: "a1",
+        status: "failed",
+        failure: {
+          code: "budget-cap-exceeded",
+          detail: "over the cap",
+          delegationId: "d1",
+          caveat: { type: "budget-cap", description: "cap", value: "1000000" },
+        },
+      });
+      const s = reduce(emptyAuthorityGraphState(), event("capability.failed", failed, 7));
+
+      expect(s.capabilities.get("c9")?.status).toBe("failed");
+      expect(s.lastFailure).toEqual({
+        seq: 7,
+        agentId: "a1",
+        capabilityId: "c9",
+        code: "budget-cap-exceeded",
+      });
+    });
+
+    it("keeps the latest failure (re-keyed by seq) so the red flash re-triggers", () => {
+      let s = reduce(
+        emptyAuthorityGraphState(),
+        event(
+          "capability.failed",
+          capability({
+            id: "c1",
+            status: "failed",
+            failure: { code: "budget-cap-exceeded", detail: "", delegationId: null, caveat: null },
+          }),
+          3,
+        ),
+      );
+      s = reduce(
+        s,
+        event(
+          "capability.failed",
+          capability({
+            id: "c2",
+            ownerAgentId: "a2",
+            status: "failed",
+            failure: { code: "authority-revoked", detail: "", delegationId: "d2", caveat: null },
+          }),
+          8,
+        ),
+      );
+      expect(s.lastFailure?.seq).toBe(8);
+      expect(s.lastFailure?.agentId).toBe("a2");
+      expect(s.lastFailure?.code).toBe("authority-revoked");
     });
   });
 

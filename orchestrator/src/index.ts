@@ -47,6 +47,25 @@ function singleHopProofOptions(): Pick<RunMissionOptions, "singleHopProof"> {
   };
 }
 
+/**
+ * Rogue-agent containment beat (TODO Task 3). When ROGUE_BEAT=1, after the
+ * normal work drains the last planned specialist attempts an over-cap purchase
+ * (blocked by the budget-cap caveat) and then waits ~45 s to be fired via
+ * `POST /missions/:id/agents/:agentId/fire`; once fired, its next in-budget buy
+ * fails with `authority-revoked`. Times out harmlessly if nobody fires it.
+ * Off by default; ignored on the single-hop proof path (no specialists there).
+ */
+const ROGUE_BEAT = process.env.ROGUE_BEAT === "1";
+function rogueBeatOptions(): Pick<RunMissionOptions, "rogueBeat"> {
+  if (!ROGUE_BEAT) return {};
+  return {
+    rogueBeat: {
+      // A real seller URL for honesty — the blocked attempts never fetch it.
+      endpoint: capabilityEndpoint(defaultCapabilitiesBaseUrl(), PROOF_CAPABILITY_NAME),
+    },
+  };
+}
+
 // Ports wired via createPorts(): the ReasoningPort is REAL (Venice, when
 // VENICE_API_KEY / REASONING_PROVIDER=venice is set); the on-chain ports are
 // env-selected (mock vs real ERC-7710 / x402). Built once and shared between
@@ -176,7 +195,7 @@ app.post("/missions", async (req, res) => {
     pendingRuns.set(mission.id, { mission, managerIdentity });
   } else {
     // Mock path: fire-and-forget the lifecycle now; progress streams over SSE.
-    void engine.runMission(mission, { managerIdentity, ...singleHopProofOptions() });
+    void engine.runMission(mission, { managerIdentity, ...singleHopProofOptions(), ...rogueBeatOptions() });
   }
 
   res.status(201).json({ mission, rootDelegation });
@@ -227,9 +246,22 @@ app.post("/missions/:id/root-delegation", (req, res) => {
 
   // Now run the lifecycle, reusing the pre-minted Manager identity; progress
   // streams over SSE (/events).
-  void engine.runMission(mission, { managerIdentity, ...singleHopProofOptions() });
+  void engine.runMission(mission, { managerIdentity, ...singleHopProofOptions(), ...rogueBeatOptions() });
 
   res.status(202).json({ ok: true, delegationRef });
+});
+
+/**
+ * Fire an agent mid-mission (the rogue-containment beat's kill switch, but
+ * valid on any running specialist). Revokes its inbound delegation NOW via the
+ * same real off-chain teardown dissolution uses: the signed ERC-7710 grant is
+ * discarded, so the agent's next buy fails with `authority-revoked` while the
+ * rest of the institution keeps working.
+ */
+app.post("/missions/:id/agents/:agentId/fire", async (req, res) => {
+  const result = await engine.fireAgent(req.params.id, req.params.agentId);
+  if (!result.ok) return res.status(result.status).json({ error: result.error });
+  res.status(202).json({ ok: true });
 });
 
 /**

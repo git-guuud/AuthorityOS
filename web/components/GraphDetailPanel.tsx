@@ -1,11 +1,13 @@
 "use client";
 
+import { useState } from "react";
 import type {
   Agent,
   Capability,
   Delegation,
   Transaction,
 } from "@authorityos/shared";
+import { fireAgent } from "@/lib/orchestrator";
 
 /** Format a smallest-unit token amount (USDC 6dp) as a human USDC string. */
 function usdc(amount: string): string {
@@ -73,12 +75,102 @@ function TxLink({ tx }: { tx: Transaction | undefined }) {
   );
 }
 
+/**
+ * Why a purchase was refused — rendered inside the capability row. For a
+ * caveat block this shows the actual ERC-7710 caveat that bounds the spend
+ * (the on-chain mechanism, not an app preference); for a revocation it names
+ * the discarded grant.
+ */
+function FailureDetail({ capability }: { capability: Capability }) {
+  const failure = capability.failure;
+  if (!failure) return null;
+  return (
+    <div className="mt-1.5 rounded-md border border-revoke/40 bg-revoke/10 px-2 py-1.5">
+      <span className="font-mono text-[9px] uppercase tracking-wider text-revoke">
+        {failure.code === "authority-revoked"
+          ? "✕ authority revoked"
+          : "✕ blocked by delegation caveat"}
+      </span>
+      <p className="mt-1 text-[10px] leading-relaxed text-slate-400">
+        {failure.detail}
+      </p>
+      {failure.caveat && (
+        <div className="mt-1.5 flex items-center justify-between rounded border border-edge bg-canvas px-1.5 py-1">
+          <span className="font-mono text-[9px] uppercase text-authority">
+            {failure.caveat.type}
+          </span>
+          <span className="font-mono text-[10px] text-slate-300">
+            {failure.caveat.type === "budget-cap"
+              ? usdc(failure.caveat.value)
+              : failure.caveat.value}
+          </span>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/**
+ * The kill switch: revoke this specialist's delegation NOW, mid-mission. The
+ * orchestrator discards the signed ERC-7710 grant (real off-chain teardown),
+ * so the agent's next buy attempt fails with `authority-revoked` while the
+ * rest of the institution keeps working.
+ */
+function FireButton({
+  missionId,
+  agent,
+  delegations,
+}: {
+  missionId: string;
+  agent: Agent;
+  delegations: Map<string, Delegation>;
+}) {
+  const [phase, setPhase] = useState<"idle" | "firing" | "error">("idle");
+  const inbound = [...delegations.values()].find(
+    (d) => d.toAgentId === agent.id,
+  );
+  // Only a running specialist with live authority can be fired; the revoking →
+  // revoked transition then streams in and this control disappears with it.
+  if (agent.kind !== "specialist" || inbound?.status !== "active") return null;
+
+  async function onFire() {
+    setPhase("firing");
+    try {
+      await fireAgent(missionId, agent.id);
+      // Leave "firing" showing — the agent.revoked event unmounts this button.
+    } catch {
+      setPhase("error");
+    }
+  }
+
+  return (
+    <div className="flex flex-col gap-1">
+      <button
+        onClick={onFire}
+        disabled={phase === "firing"}
+        className="w-full rounded-md border border-revoke/50 bg-revoke/10 px-2 py-1.5 text-[11px] font-medium text-revoke transition hover:bg-revoke/20 disabled:cursor-wait disabled:opacity-60"
+      >
+        {phase === "firing" ? "Revoking authority…" : "🔥 Fire this agent"}
+      </button>
+      <p className="text-[9px] leading-relaxed text-slate-600">
+        {phase === "error"
+          ? "Firing failed — is the orchestrator reachable?"
+          : "Revokes its ERC-7710 delegation immediately; the rest of the org keeps working."}
+      </p>
+    </div>
+  );
+}
+
 function AgentDetail({
   agent,
   capabilities,
+  missionId,
+  delegations,
 }: {
   agent: Agent;
   capabilities: Map<string, Capability>;
+  missionId?: string;
+  delegations: Map<string, Delegation>;
 }) {
   const { allocated, spent, remaining } = agent.budget;
   const pctSpent =
@@ -147,6 +239,7 @@ function AgentDetail({
                   {c.status}
                 </span>
               </div>
+              <FailureDetail capability={c} />
             </div>
           ))
         )}
@@ -157,6 +250,14 @@ function AgentDetail({
           <span className="font-mono">{short(agent.address)}</span>
         </Row>
       </Section>
+
+      {missionId && (
+        <FireButton
+          missionId={missionId}
+          agent={agent}
+          delegations={delegations}
+        />
+      )}
     </div>
   );
 }
@@ -243,6 +344,7 @@ export interface GraphSelection {
 
 export function GraphDetailPanel({
   selection,
+  missionId,
   agents,
   delegations,
   capabilities,
@@ -250,6 +352,7 @@ export function GraphDetailPanel({
   onClose,
 }: {
   selection: GraphSelection;
+  missionId?: string;
   agents: Map<string, Agent>;
   delegations: Map<string, Delegation>;
   capabilities: Map<string, Capability>;
@@ -272,7 +375,14 @@ export function GraphDetailPanel({
       >
         ✕
       </button>
-      {agent && <AgentDetail agent={agent} capabilities={capabilities} />}
+      {agent && (
+        <AgentDetail
+          agent={agent}
+          capabilities={capabilities}
+          missionId={missionId}
+          delegations={delegations}
+        />
+      )}
       {delegation && (
         <DelegationDetail
           delegation={delegation}

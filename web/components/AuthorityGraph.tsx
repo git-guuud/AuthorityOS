@@ -15,7 +15,7 @@ import type {
   Transaction,
 } from "@authorityos/shared";
 import { GraphDetailPanel, type GraphSelection } from "./GraphDetailPanel";
-import type { SpendPulse } from "@/lib/useAuthorityGraph";
+import type { FailurePulse, SpendPulse } from "@/lib/useAuthorityGraph";
 
 const KIND_ACCENT: Record<Agent["kind"], string> = {
   root: "#34d399",
@@ -24,6 +24,7 @@ const KIND_ACCENT: Record<Agent["kind"], string> = {
 };
 
 const SPEND_COLOR = "#f59e0b"; // matches tailwind `spend`
+const REVOKE_COLOR = "#ef4444"; // matches tailwind `revoke`
 
 function depthOf(agent: Agent, byId: Map<string, Agent>): number {
   let depth = 0;
@@ -104,45 +105,68 @@ function delegationEdge(
   d: Delegation,
   selected: boolean,
   pulsing: boolean,
+  failing: FailurePulse | null,
 ): Edge {
   const revoked = d.status === "revoked";
   const pending = d.status === "pending";
-  const stroke = pulsing ? SPEND_COLOR : revoked ? "#ef4444" : "#7c5cff";
+  const stroke = failing
+    ? REVOKE_COLOR
+    : pulsing
+      ? SPEND_COLOR
+      : revoked
+        ? REVOKE_COLOR
+        : "#7c5cff";
   return {
     id: d.id,
     source: d.fromAgentId,
     target: d.toAgentId,
-    animated: pending || pulsing,
+    animated: pending || pulsing || !!failing,
     style: {
       stroke,
-      strokeWidth: pulsing ? 3 : selected ? 2.5 : 1.5,
-      strokeDasharray: revoked ? "4 4" : undefined,
-      opacity: revoked ? 0.4 : 1,
+      strokeWidth: failing ? 3.5 : pulsing ? 3 : selected ? 2.5 : 1.5,
+      strokeDasharray: revoked && !failing ? "4 4" : undefined,
+      opacity: revoked && !failing ? 0.4 : 1,
       transition: "stroke 0.2s, stroke-width 0.2s",
     },
-    label: pulsing
-      ? `− ${(Number(d.budgetCap) / 1e6).toFixed(0)} USDC`
-      : `${(Number(d.budgetCap) / 1e6).toFixed(0)} USDC`,
-    labelStyle: { fill: pulsing ? SPEND_COLOR : "#94a3b8", fontSize: 10 },
+    label: failing
+      ? failing.code === "authority-revoked"
+        ? "✕ authority revoked"
+        : "✕ blocked by caveat"
+      : pulsing
+        ? `− ${(Number(d.budgetCap) / 1e6).toFixed(0)} USDC`
+        : `${(Number(d.budgetCap) / 1e6).toFixed(0)} USDC`,
+    labelStyle: {
+      fill: failing ? REVOKE_COLOR : pulsing ? SPEND_COLOR : "#94a3b8",
+      fontSize: 10,
+      fontWeight: failing ? 600 : undefined,
+    },
     labelBgStyle: { fill: "#0b0f1a" },
   };
 }
 
 export function AuthorityGraph({
+  missionId,
   agents,
   delegations,
   capabilities,
   transactions,
   lastSpend,
+  lastFailure,
 }: {
+  missionId?: string;
   agents: Map<string, Agent>;
   delegations: Map<string, Delegation>;
   capabilities: Map<string, Capability>;
   transactions: Map<string, Transaction>;
   lastSpend: SpendPulse | null;
+  lastFailure: FailurePulse | null;
 }) {
   const [selection, setSelection] = useState<GraphSelection | null>(null);
   const [pulsingEdgeId, setPulsingEdgeId] = useState<string | null>(null);
+  const [failingEdge, setFailingEdge] = useState<{
+    edgeId: string;
+    pulse: FailurePulse;
+  } | null>(null);
 
   // When a spend lands, pulse the active delegation edge feeding that agent.
   useEffect(() => {
@@ -157,6 +181,21 @@ export function AuthorityGraph({
     // Re-run per distinct spend (seq), not on every delegation-map change.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [lastSpend?.seq]);
+
+  // When a purchase is refused, flash the inbound edge red (the rogue beat).
+  // Held longer than the spend pulse — this is the moment the demo turns on.
+  useEffect(() => {
+    if (!lastFailure) return;
+    const edge = [...delegations.values()].find(
+      (d) => d.toAgentId === lastFailure.agentId,
+    );
+    if (!edge) return;
+    setFailingEdge({ edgeId: edge.id, pulse: lastFailure });
+    const t = setTimeout(() => setFailingEdge(null), 2600);
+    return () => clearTimeout(t);
+    // Re-run per distinct failure (seq), not on every delegation-map change.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [lastFailure?.seq]);
 
   const { nodes, edges } = useMemo(() => {
     const list = [...agents.values()];
@@ -173,10 +212,11 @@ export function AuthorityGraph({
         d,
         selection?.kind === "edge" && selection.id === d.id,
         pulsingEdgeId === d.id,
+        failingEdge?.edgeId === d.id ? failingEdge.pulse : null,
       ),
     );
     return { nodes, edges };
-  }, [agents, delegations, selection, pulsingEdgeId]);
+  }, [agents, delegations, selection, pulsingEdgeId, failingEdge]);
 
   if (nodes.length === 0) {
     return (
@@ -207,6 +247,7 @@ export function AuthorityGraph({
       {selection && (
         <GraphDetailPanel
           selection={selection}
+          missionId={missionId}
           agents={agents}
           delegations={delegations}
           capabilities={capabilities}

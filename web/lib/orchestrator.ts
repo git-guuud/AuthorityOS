@@ -99,6 +99,26 @@ export async function postRootDelegation(
 }
 
 /**
+ * Fire an agent mid-mission (`POST /missions/:id/agents/:agentId/fire`). The
+ * orchestrator revokes the agent's inbound delegation immediately — the same
+ * real off-chain teardown dissolution uses — so its next buy attempt fails
+ * with `authority-revoked` while the rest of the institution keeps working.
+ */
+export async function fireAgent(
+  missionId: string,
+  agentId: string,
+): Promise<void> {
+  const res = await fetch(
+    `${ORCHESTRATOR_URL}/missions/${missionId}/agents/${agentId}/fire`,
+    { method: "POST" },
+  );
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({}));
+    throw new Error(body.error ?? `fireAgent failed (${res.status})`);
+  }
+}
+
+/**
  * Point-in-time snapshot of one mission's authority graph (`GET /missions/:id`).
  * The live graph seeds from this before folding the SSE stream, so a reload
  * mid-mission rebuilds rather than starting blank. Returns null on 404 (mission

@@ -25,6 +25,7 @@ import type {
   AuthorityEvent,
   Budget,
   Capability,
+  CapabilityFailure,
   Caveat,
   Delegation,
   Mission,
@@ -59,6 +60,20 @@ export interface RunMissionOptions {
    * STATUS.md step 3 / the ERC-7715 pivot continuation plan.
    */
   singleHopProof?: { name: string; endpoint: string; price: TokenAmount };
+  /**
+   * Rogue-agent containment beat (ROGUE_BEAT=1). After the normal work queue
+   * drains (before report synthesis), the LAST planned specialist goes rogue:
+   * it attempts a purchase priced over its remaining delegated budget, which the
+   * budget-cap caveat blocks (`capability.failed`, code `budget-cap-exceeded`).
+   * It then waits a bounded window (~45 s) to be FIRED mid-mission
+   * (`POST /missions/:id/agents/:agentId/fire`): once its delegation is revoked,
+   * it attempts one more — this time in-budget — purchase, which fails with
+   * `authority-revoked` (the discarded grant provably stops working). If nobody
+   * fires it, the beat times out and the mission simply continues, so the same
+   * run is performable live and safe as a recorded fallback. `endpoint` is a
+   * real seller URL for honesty, but the blocked buys never fetch it.
+   */
+  rogueBeat?: { endpoint: string };
 }
 
 export interface EngineDeps {
@@ -82,6 +97,18 @@ const MAX_AGENTS = 12;
  * phases still emit as distinct events without real delay.
  */
 const CONFIRM_MS = 350;
+
+/**
+ * Rogue beat pacing: how long the rogue specialist waits to be fired before the
+ * beat times out and the mission continues (ticks × ms ≈ 45 s live; in tests
+ * `clock.sleep` is a no-op so the bounded loop drains instantly).
+ */
+const ROGUE_WAIT_TICKS = 90;
+const ROGUE_TICK_MS = 500;
+/** What the rogue tries to buy beyond its cap (a real seller URL, never fetched). */
+const ROGUE_OVERSPEND_NAME = "Institutional Data Archive (bulk)";
+/** The in-budget purchase the FIRED rogue attempts — blocked by revocation. */
+const ROGUE_RETRY_NAME = "Premium Trend Data Feed";
 
 function makeBudget(allocated: TokenAmount, spent: TokenAmount = "0"): Budget {
   return {
@@ -182,11 +209,21 @@ export class OrchestrationEngine {
       await clock.sleep(300);
     }
 
+    // Rogue beat: the LAST planned specialist is the designated rogue (capture
+    // its id now — the work queue is consumed below).
+    const rogueAgentId = opts.rogueBeat ? work.at(-1)?.agent.id : undefined;
+
     // Each agent executes its action plan; spawned sub-agents join the queue.
     while (work.length > 0) {
       const { agent, objective } = work.shift()!;
       const spawned = await this.runAgentActions(state, agent, objective);
       work.push(...spawned);
+    }
+
+    // Rogue beat (demo): the rogue overspends (caveat blocks it), then waits to
+    // be fired; the rest of the lifecycle continues regardless of the outcome.
+    if (opts.rogueBeat && rogueAgentId) {
+      await this.runRogueBeat(state, rogueAgentId, opts.rogueBeat);
     }
 
     // All purchases are in → the Manager writes the mission's actual artifact
@@ -288,6 +325,14 @@ export class OrchestrationEngine {
             console.warn(`[engine] MAX_AGENTS reached; skipping ${action.role}`);
             break;
           }
+          // A fired agent cannot redelegate: its own grant is gone, so a child
+          // delegation would no longer be a subset of anything it holds.
+          if (this.authorityRevoked(state, agent.id)) {
+            console.warn(
+              `[engine] ${agent.role} was revoked mid-mission; skipping spawn of ${action.role}`,
+            );
+            break;
+          }
           const sub = await this.createAgent(state, {
             parent: agent,
             kind: "specialist",
@@ -314,6 +359,97 @@ export class OrchestrationEngine {
     }
 
     return spawned;
+  }
+
+  /**
+   * The rogue-agent containment beat (see {@link RunMissionOptions.rogueBeat}).
+   * Two failures, two different authority mechanisms, both judge-visible:
+   *
+   *   1. OVERSPEND — the rogue attempts a buy priced over its remaining budget.
+   *      The delegation's budget-cap caveat blocks it (`budget-cap-exceeded`).
+   *   2. REVOCATION — if the operator fires the rogue while it waits, its next
+   *      attempt is IN budget but still fails (`authority-revoked`): the signed
+   *      grant was discarded, so there is nothing left to redeem.
+   *
+   * If nobody fires it within the window, the beat times out and the agent goes
+   * back to idle — the mission completes either way (deterministic fallback).
+   */
+  private async runRogueBeat(
+    state: MissionState,
+    rogueAgentId: string,
+    beat: { endpoint: string },
+  ): Promise<void> {
+    const { clock } = this.deps;
+    const rogue = state.agents.get(rogueAgentId);
+    if (!rogue || this.authorityRevoked(state, rogue.id)) return;
+    this.updateAgent(state, rogue.id, { status: "working" });
+
+    // 1. The overspend: strictly above the remaining delegated budget, so the
+    // budget-cap guard (mirroring the on-chain caveat) must reject it.
+    const remaining = BigInt(state.agents.get(rogue.id)!.budget.remaining);
+    await this.buyCapability(state, rogue, {
+      name: ROGUE_OVERSPEND_NAME,
+      endpoint: beat.endpoint,
+      price: (remaining * 2n + 1_000_000n).toString(),
+    });
+
+    // 2. Wait (bounded) for the operator to fire the agent mid-mission.
+    const fired = () => {
+      const inbound = this.inboundDelegation(state, rogue.id);
+      return !inbound || inbound.status === "revoked";
+    };
+    for (let tick = 0; tick < ROGUE_WAIT_TICKS && !fired(); tick++) {
+      await clock.sleep(ROGUE_TICK_MS);
+    }
+
+    if (!fired()) {
+      // Timed out un-fired: the rogue stands down and the mission continues.
+      this.updateAgent(state, rogue.id, { status: "idle" });
+      return;
+    }
+
+    // 3. Fired → one more attempt, this time within the old budget. It fails
+    // anyway: the authority itself is gone, not just the headroom.
+    const current = state.agents.get(rogue.id)!;
+    const retryPrice = BigInt(current.budget.remaining) / 2n;
+    await this.buyCapability(state, rogue, {
+      name: ROGUE_RETRY_NAME,
+      endpoint: beat.endpoint,
+      price: (retryPrice > 0n ? retryPrice : 1n).toString(),
+    });
+  }
+
+  /**
+   * Fire an agent mid-mission: revoke its inbound delegation NOW (the same real
+   * off-chain teardown dissolution uses — the signed grant is discarded, so it
+   * can never again be presented for x402 redemption). The rest of the
+   * institution keeps working; the fired agent's later buys fail with
+   * `authority-revoked` and it can no longer redelegate. Only specialists can
+   * be fired — the root holds the funds and the Manager owns the lifecycle.
+   * Returns an HTTP-ready result instead of throwing (consumed by the fire
+   * endpoint).
+   */
+  async fireAgent(
+    missionId: string,
+    agentId: string,
+  ): Promise<{ ok: true } | { ok: false; status: number; error: string }> {
+    const state = this.deps.store.get(missionId);
+    if (!state) return { ok: false, status: 404, error: "mission not found" };
+    const agent = state.agents.get(agentId);
+    if (!agent) return { ok: false, status: 404, error: "agent not found" };
+    if (agent.kind !== "specialist") {
+      return { ok: false, status: 409, error: "only specialist agents can be fired" };
+    }
+    const inbound = this.inboundDelegation(state, agentId);
+    if (!inbound || inbound.status === "revoked" || inbound.status === "revoking") {
+      return {
+        ok: false,
+        status: 409,
+        error: "agent has no active delegation to revoke",
+      };
+    }
+    await this.revokeDelegation(state, inbound);
+    return { ok: true };
   }
 
   /**
@@ -366,35 +502,45 @@ export class OrchestrationEngine {
 
   /** Revoke every delegation (newest first) and fade its agents. */
   private async dissolve(state: MissionState): Promise<void> {
-    const { ports, clock } = this.deps;
+    const { clock } = this.deps;
     const delegations = [...state.delegations.values()].reverse();
 
     for (const delegation of delegations) {
       if (delegation.status === "revoked") continue;
-
-      this.updateDelegation(state, delegation.id, { status: "revoking" });
-      this.updateAgent(state, delegation.toAgentId, { status: "revoking" });
-
-      const receipt = await ports.delegation.revoke({
-        missionId: state.mission.id,
-        delegation,
-      });
-
-      // Revocation in-flight: edge + agent stay `revoking` until the tx confirms.
-      const tx = this.submitTx(state, receipt);
-      await this.confirmTx(state, tx.id, receipt);
-
-      this.updateDelegation(state, delegation.id, {
-        status: "revoked",
-        revocationTxId: tx.id,
-      });
-      this.publish(state, "delegation.revoked", { delegationId: delegation.id });
-
-      this.updateAgent(state, delegation.toAgentId, { status: "revoked" });
-      this.publish(state, "agent.revoked", { agentId: delegation.toAgentId });
-
+      await this.revokeDelegation(state, delegation);
       await clock.sleep(250);
     }
+  }
+
+  /**
+   * Tear one delegation down (used by both dissolution and a mid-mission
+   * firing): real off-chain teardown via the DelegationPort, with the edge and
+   * agent held `revoking` while the receipt is in flight.
+   */
+  private async revokeDelegation(
+    state: MissionState,
+    delegation: Delegation,
+  ): Promise<void> {
+    this.updateDelegation(state, delegation.id, { status: "revoking" });
+    this.updateAgent(state, delegation.toAgentId, { status: "revoking" });
+
+    const receipt = await this.deps.ports.delegation.revoke({
+      missionId: state.mission.id,
+      delegation,
+    });
+
+    // Revocation in-flight: edge + agent stay `revoking` until the tx confirms.
+    const tx = this.submitTx(state, receipt);
+    await this.confirmTx(state, tx.id, receipt);
+
+    this.updateDelegation(state, delegation.id, {
+      status: "revoked",
+      revocationTxId: tx.id,
+    });
+    this.publish(state, "delegation.revoked", { delegationId: delegation.id });
+
+    this.updateAgent(state, delegation.toAgentId, { status: "revoked" });
+    this.publish(state, "agent.revoked", { agentId: delegation.toAgentId });
   }
 
   // ─── Agent + delegation creation ────────────────────────────────────────────
@@ -455,6 +601,44 @@ export class OrchestrationEngine {
     return state.agents.get(agent.id)!;
   }
 
+  /** The agent's inbound delegation — the authority it buys/redelegates under. */
+  private inboundDelegation(
+    state: MissionState,
+    agentId: string,
+  ): Delegation | undefined {
+    return [...state.delegations.values()].find((d) => d.toAgentId === agentId);
+  }
+
+  /** True once the agent's inbound delegation is being / has been torn down. */
+  private authorityRevoked(state: MissionState, agentId: string): boolean {
+    const inbound = this.inboundDelegation(state, agentId);
+    return !inbound || inbound.status === "revoked" || inbound.status === "revoking";
+  }
+
+  /** Record a refused purchase: a `failed` capability carrying WHY (no charge). */
+  private failCapability(
+    state: MissionState,
+    agent: Agent,
+    action: { name: string; endpoint: string; price: TokenAmount },
+    failure: CapabilityFailure,
+  ): void {
+    const failed: Capability = {
+      id: this.deps.ids.next("cap"),
+      missionId: state.mission.id,
+      ownerAgentId: agent.id,
+      name: action.name,
+      endpoint: action.endpoint,
+      price: action.price,
+      status: "failed",
+      failure,
+      paymentTxId: null,
+      createdAt: this.deps.clock.now(),
+    };
+    state.capabilities.set(failed.id, failed);
+    this.publish(state, "capability.failed", failed);
+    console.warn(`[engine] purchase blocked (${failure.code}): ${failure.detail}`);
+  }
+
   /** Buy a capability via x402 and charge it against the agent's budget. */
   private async buyCapability(
     state: MissionState,
@@ -463,32 +647,43 @@ export class OrchestrationEngine {
   ): Promise<void> {
     const { ports, clock, ids } = this.deps;
     const now = clock.now();
+    const buyer = state.agents.get(agent.id)!;
+    const inbound = this.inboundDelegation(state, agent.id);
+
+    // Authority check. A revoked (fired/dissolved) agent's signed ERC-7710
+    // grant was discarded by the DelegationPort, so the real PaymentPort could
+    // not even build a redemption for it — there is nothing left to present to
+    // the facilitator. Refuse before attempting the purchase.
+    if (this.authorityRevoked(state, agent.id)) {
+      this.failCapability(state, agent, action, {
+        code: "authority-revoked",
+        detail:
+          `${buyer.role}'s delegated authority was revoked — the signed ERC-7710 ` +
+          `grant was discarded and can no longer be presented for x402 redemption`,
+        delegationId: inbound?.id ?? null,
+        caveat: null,
+      });
+      return;
+    }
 
     // Budget-ceiling guardrail. The agent's delegated authority carries an
-    // ERC-7710 budget-cap caveat, so an x402 payment that would exceed its
-    // remaining budget is rejected on-chain and never settles — a runaway agent
-    // cannot overspend the root grant. Enforce it here before attempting the
-    // purchase: record the capability as `failed`, charge nothing, and keep the
-    // mission running (the agent simply doesn't get this capability).
-    const buyer = state.agents.get(agent.id)!;
+    // ERC-7710 budget-cap caveat (encoded on-chain as an ERC-20 transfer-amount
+    // scope), so an x402 payment that would exceed its remaining budget is
+    // rejected on-chain and never settles — a runaway agent cannot overspend
+    // the root grant. Enforce it here before attempting the purchase: record
+    // the capability as `failed` carrying the caveat that bounds the spend,
+    // charge nothing, and keep the mission running.
     if (BigInt(action.price) > BigInt(buyer.budget.remaining)) {
-      const failed: Capability = {
-        id: ids.next("cap"),
-        missionId: state.mission.id,
-        ownerAgentId: agent.id,
-        name: action.name,
-        endpoint: action.endpoint,
-        price: action.price,
-        status: "failed",
-        paymentTxId: null,
-        createdAt: now,
-      };
-      state.capabilities.set(failed.id, failed);
-      this.publish(state, "capability.failed", failed);
-      console.warn(
-        `[engine] budget ceiling: ${buyer.role} cannot afford "${action.name}" ` +
-          `(price ${action.price} > remaining ${buyer.budget.remaining}); purchase blocked`,
-      );
+      this.failCapability(state, agent, action, {
+        code: "budget-cap-exceeded",
+        detail:
+          `${buyer.role} attempted to spend ${action.price} with only ` +
+          `${buyer.budget.remaining} of its delegated budget remaining — blocked ` +
+          `by the delegation's budget-cap caveat (the on-chain ERC-20 ` +
+          `transfer-amount ceiling), not by an app-level preference`,
+        delegationId: inbound?.id ?? null,
+        caveat: inbound?.caveats.find((c) => c.type === "budget-cap") ?? null,
+      });
       return;
     }
 
@@ -500,6 +695,7 @@ export class OrchestrationEngine {
       endpoint: action.endpoint,
       price: action.price,
       status: "purchasing",
+      failure: null,
       paymentTxId: null,
       createdAt: now,
     };

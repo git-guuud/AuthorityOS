@@ -164,6 +164,27 @@ export interface RootGrantWire {
 
 export type CapabilityStatus = "purchasing" | "acquired" | "failed";
 
+/**
+ * Why a capability purchase was refused. Both codes are delegation-level
+ * rejections, not app preferences:
+ *   - `budget-cap-exceeded` — the price exceeds the buyer's remaining delegated
+ *     budget; the same ceiling is encoded on-chain in the delegation's
+ *     erc20 transfer-amount caveat, so a settle would revert anyway. `caveat`
+ *     carries the specific caveat that bounds the spend.
+ *   - `authority-revoked` — the buyer's inbound delegation was revoked (fired
+ *     mid-mission / dissolved); the signed grant was discarded, so it can never
+ *     again be presented for x402 redemption.
+ */
+export interface CapabilityFailure {
+  code: "budget-cap-exceeded" | "authority-revoked";
+  /** Human-readable explanation rendered in the UI. */
+  detail: string;
+  /** The delegation whose caveat / revocation blocked the buy. */
+  delegationId: string | null;
+  /** The caveat that bounds the spend (budget-cap rejections). */
+  caveat: Caveat | null;
+}
+
 export interface Capability {
   id: string;
   missionId: string;
@@ -174,6 +195,8 @@ export interface Capability {
   endpoint: string;
   price: TokenAmount;
   status: CapabilityStatus;
+  /** Why the purchase was refused; null unless status is "failed". */
+  failure: CapabilityFailure | null;
   /** x402 payment tx, charged against the owner's delegated budget. */
   paymentTxId: string | null;
   createdAt: ISODateTime;

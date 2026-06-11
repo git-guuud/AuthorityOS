@@ -25,6 +25,19 @@ export interface SpendPulse {
   reason: string;
 }
 
+/**
+ * A transient "a purchase was just refused" signal — the rogue beat's red
+ * flash. The graph pulses the delegation edge feeding the blocked agent and
+ * labels it with the refusal mechanism. Keyed by `seq` like {@link SpendPulse}.
+ */
+export interface FailurePulse {
+  seq: number;
+  agentId: string;
+  capabilityId: string;
+  /** Why it was refused (mirrors CapabilityFailure.code); null if unknown. */
+  code: "budget-cap-exceeded" | "authority-revoked" | null;
+}
+
 export interface AuthorityGraphState {
   mission: Mission | null;
   agents: Map<string, Agent>;
@@ -35,6 +48,8 @@ export interface AuthorityGraphState {
   transactions: Map<string, Transaction>;
   /** Latest budget spend, drives the edge spend-pulse; null until first spend. */
   lastSpend: SpendPulse | null;
+  /** Latest refused purchase, drives the red edge flash; null until one fails. */
+  lastFailure: FailurePulse | null;
   /** The mission's synthesized research report (the artifact), once completed. */
   report: MissionReport | null;
   /** Report synthesis lifecycle: idle until the Manager starts writing. */
@@ -49,6 +64,7 @@ const empty = (): AuthorityGraphState => ({
   capabilities: new Map(),
   transactions: new Map(),
   lastSpend: null,
+  lastFailure: null,
   report: null,
   reportStatus: "idle",
   connected: false,
@@ -68,6 +84,7 @@ function seedFromSnapshot(snap: MissionSnapshot): AuthorityGraphState {
     capabilities: new Map(snap.capabilities.map((c) => [c.id, c])),
     transactions: new Map(snap.transactions.map((t) => [t.id, t])),
     lastSpend: null,
+    lastFailure: null,
     report: snap.report ?? null,
     reportStatus: snap.report ? "completed" : "idle",
     connected: false,
@@ -112,11 +129,25 @@ function reduce(
       return { ...state, delegations };
     }
     case "capability.purchasing":
-    case "capability.acquired":
-    case "capability.failed": {
+    case "capability.acquired": {
       const capabilities = new Map(state.capabilities);
       capabilities.set(event.payload.id, event.payload);
       return { ...state, capabilities };
+    }
+    case "capability.failed": {
+      const capabilities = new Map(state.capabilities);
+      capabilities.set(event.payload.id, event.payload);
+      return {
+        ...state,
+        capabilities,
+        // A refused purchase is the rogue beat's moment — flash the edge red.
+        lastFailure: {
+          seq: event.seq,
+          agentId: event.payload.ownerAgentId,
+          capabilityId: event.payload.id,
+          code: event.payload.failure?.code ?? null,
+        },
+      };
     }
     case "budget.spent":
       return {

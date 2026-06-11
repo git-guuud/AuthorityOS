@@ -480,6 +480,130 @@ describe("OrchestrationEngine (mock ports)", () => {
     }
   });
 
+  it("rogue beat (un-fired): the overspend is blocked by the budget-cap caveat and the mission completes", async () => {
+    const { store, engine, log } = setup();
+    const mission = newMission();
+    store.create(mission);
+
+    await engine.runMission(mission, {
+      rogueBeat: { endpoint: "http://localhost:4402/capabilities/trend-data" },
+    });
+
+    const snap = store.snapshot(mission.id)!;
+    expect(snap.mission.status).toBe("completed");
+
+    // The rogue is the LAST planned specialist (Writer Agent in the mock plan).
+    const writer = snap.agents.find((a) => a.role === "Writer Agent")!;
+    const failed = snap.capabilities.filter((c) => c.status === "failed");
+    expect(failed).toHaveLength(1);
+    const overspend = failed[0]!;
+    expect(overspend.ownerAgentId).toBe(writer.id);
+    expect(overspend.name).toBe("Institutional Data Archive (bulk)");
+    // Strictly over the rogue's whole allocation — only the cap can block it.
+    expect(BigInt(overspend.price)).toBeGreaterThan(BigInt(writer.budget.allocated));
+
+    // The failure names the mechanism: the budget-cap caveat on the rogue's
+    // own inbound delegation (what the UI renders as "the caveat killed it").
+    expect(overspend.failure?.code).toBe("budget-cap-exceeded");
+    const inbound = snap.delegations.find((d) => d.toAgentId === writer.id)!;
+    expect(overspend.failure?.delegationId).toBe(inbound.id);
+    expect(overspend.failure?.caveat).toEqual(
+      inbound.caveats.find((c) => c.type === "budget-cap"),
+    );
+
+    // Nothing was charged, no retry happened (the beat timed out un-fired), and
+    // the rest of the mission was untouched: real purchase + report intact.
+    expect(writer.budget.spent).toBe("0");
+    expect(snap.capabilities.some((c) => c.status === "acquired")).toBe(true);
+    expect(snap.report).not.toBeNull();
+    expect(log.filter((e) => e.type === "capability.failed")).toHaveLength(1);
+  });
+
+  it("rogue beat (fired): revocation mid-mission makes even an in-budget buy fail, org continues", async () => {
+    const { store, events, engine, log } = setup();
+    const mission = newMission();
+    store.create(mission);
+
+    // The live demo's click: fire the rogue the moment its overspend is blocked.
+    let fired: Promise<{ ok: boolean }> | undefined;
+    events.subscribe((e) => {
+      if (
+        e.type === "capability.failed" &&
+        e.payload.failure?.code === "budget-cap-exceeded" &&
+        !fired
+      ) {
+        fired = engine.fireAgent(mission.id, e.payload.ownerAgentId);
+      }
+    });
+
+    await engine.runMission(mission, {
+      rogueBeat: { endpoint: "http://localhost:4402/capabilities/trend-data" },
+    });
+
+    expect(fired).toBeDefined();
+    expect(await fired!).toEqual({ ok: true });
+
+    const snap = store.snapshot(mission.id)!;
+    expect(snap.mission.status).toBe("completed");
+
+    // Two failures, two mechanisms: the caveat block, then the revocation block.
+    const failed = snap.capabilities.filter((c) => c.status === "failed");
+    expect(failed).toHaveLength(2);
+    expect(failed[0]!.failure?.code).toBe("budget-cap-exceeded");
+    const retry = failed[1]!;
+    expect(retry.failure?.code).toBe("authority-revoked");
+    // The retry was IN budget — only the discarded grant blocked it.
+    const writer = snap.agents.find((a) => a.role === "Writer Agent")!;
+    expect(BigInt(retry.price)).toBeLessThanOrEqual(BigInt(writer.budget.remaining));
+    expect(retry.failure?.delegationId).toBe(
+      snap.delegations.find((d) => d.toAgentId === writer.id)!.id,
+    );
+
+    // The firing (delegation.revoked) lands BEFORE the failed retry — the
+    // authority provably stopped working, not the other way round.
+    const revokedSeq = log.find((e) => e.type === "delegation.revoked")!.seq;
+    const retryFailSeq = log.filter((e) => e.type === "capability.failed")[1]!.seq;
+    expect(revokedSeq).toBeLessThan(retryFailSeq);
+
+    // The rest of the institution kept working and the artifact still shipped.
+    expect(snap.capabilities.some((c) => c.status === "acquired")).toBe(true);
+    expect(snap.report).not.toBeNull();
+    // Dissolution still completes cleanly around the already-revoked edge.
+    expect(snap.delegations.every((d) => d.status === "revoked")).toBe(true);
+    expect(
+      snap.agents.filter((a) => a.kind !== "root").every((a) => a.status === "revoked"),
+    ).toBe(true);
+  });
+
+  it("fireAgent: rejects unknown ids, non-specialists, and already-revoked agents", async () => {
+    const { store, engine } = setup();
+    const mission = newMission();
+    store.create(mission);
+    await engine.runMission(mission); // full run — everything dissolved at the end
+
+    expect(await engine.fireAgent("mission_nope", "agent_0")).toMatchObject({
+      ok: false,
+      status: 404,
+    });
+    expect(await engine.fireAgent(mission.id, "agent_nope")).toMatchObject({
+      ok: false,
+      status: 404,
+    });
+
+    const snap = store.snapshot(mission.id)!;
+    const manager = snap.agents.find((a) => a.kind === "manager")!;
+    expect(await engine.fireAgent(mission.id, manager.id)).toMatchObject({
+      ok: false,
+      status: 409,
+    });
+    // Specialists exist but their delegations are already revoked (dissolved).
+    const specialist = snap.agents.find((a) => a.kind === "specialist")!;
+    expect(await engine.fireAgent(mission.id, specialist.id)).toMatchObject({
+      ok: false,
+      status: 409,
+    });
+  });
+
   it("single-hop proof: root → Manager → one buy → dissolve, no specialists", async () => {
     const { store, engine, log } = setup();
     const mission = newMission();
