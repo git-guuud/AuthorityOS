@@ -96,8 +96,12 @@ describe("OrchestrationEngine (mock ports)", () => {
     const research = snap.agents.find((a) => a.role === "Research Agent")!;
     expect(research.capabilityIds).toHaveLength(1);
     expect(BigInt(research.budget.spent)).toBeGreaterThan(0n);
-    expect(snap.capabilities).toHaveLength(1);
-    expect(snap.capabilities[0]!.status).toBe("acquired");
+
+    // 1 external purchase + 3 inter-agent work-product purchases (one per
+    // specialist, bought by the Manager in the trade phase). All acquired.
+    expect(snap.capabilities).toHaveLength(4);
+    expect(snap.capabilities.every((c) => c.status === "acquired")).toBe(true);
+    expect(snap.capabilities.filter((c) => c.sellerAgentId !== null)).toHaveLength(3);
   });
 
   it("relays authority in-flight: delegations go pending→active, txs submitted→confirmed", async () => {
@@ -246,10 +250,13 @@ describe("OrchestrationEngine (mock ports)", () => {
     // The guardrail blocks the spend but does NOT fail the mission.
     expect(snap.mission.status).toBe("completed");
 
-    // The capability is recorded as failed, with no payment.
-    expect(snap.capabilities).toHaveLength(1);
-    const cap = snap.capabilities[0]!;
-    expect(cap.status).toBe("failed");
+    // The external capability is recorded as failed, with no payment. (The
+    // trade phase's work-product purchases still happen — they're the Manager's
+    // own spends, unaffected by the blocked external buy.)
+    const failedCaps = snap.capabilities.filter((c) => c.status === "failed");
+    expect(failedCaps).toHaveLength(1);
+    const cap = failedCaps[0]!;
+    expect(cap.name).toBe("Overpriced Oracle");
     expect(cap.paymentTxId).toBeNull();
 
     // Nothing was charged against the Research Agent's budget.
@@ -257,8 +264,12 @@ describe("OrchestrationEngine (mock ports)", () => {
     expect(research.budget.spent).toBe("0");
     expect(research.capabilityIds).toHaveLength(0);
 
-    // No x402 payment tx was ever relayed.
-    expect(snap.transactions.some((t) => t.kind === "x402-payment")).toBe(false);
+    // The blocked buy never relayed a payment tx: only the acquired
+    // (work-product) purchases carry x402 payment txs.
+    const acquired = snap.capabilities.filter((c) => c.status === "acquired");
+    expect(snap.transactions.filter((t) => t.kind === "x402-payment")).toHaveLength(
+      acquired.length,
+    );
 
     // A capability.failed event surfaced for the live graph.
     const failedEvents = log.filter((e) => e.type === "capability.failed");
@@ -413,10 +424,12 @@ describe("OrchestrationEngine (mock ports)", () => {
     expect(log.some((e) => e.type === "report.completed")).toBe(false);
   });
 
-  it("skips synthesis when nothing was purchased (no sources, no report events)", async () => {
+  it("assembles the report from purchased work products even with no external buys", async () => {
     const { store, events, log } = setup();
     const ports = createMockPorts();
-    // No agent buys anything — there is no purchased data to write from.
+    // No agent buys external data — but each specialist still finishes with a
+    // summary, sells it in the trade phase, and the Manager's purchased parts
+    // become the report's sources.
     ports.reasoning.planAgentActions = ({ agentRole }) =>
       Promise.resolve([
         { type: "report-done" as const, summary: `${agentRole} done` },
@@ -433,9 +446,19 @@ describe("OrchestrationEngine (mock ports)", () => {
 
     await engine.runMission(mission);
 
-    expect(store.snapshot(mission.id)!.mission.status).toBe("completed");
-    expect(store.snapshot(mission.id)!.report).toBeNull();
-    expect(log.some((e) => e.type.startsWith("report."))).toBe(false);
+    const snap = store.snapshot(mission.id)!;
+    expect(snap.mission.status).toBe("completed");
+    // Every purchase is an inter-agent one (the two planned specialists' work
+    // products), and the report was written from exactly those.
+    const acquired = snap.capabilities.filter((c) => c.status === "acquired");
+    expect(acquired.length).toBeGreaterThan(0);
+    expect(acquired.every((c) => c.sellerAgentId !== null)).toBe(true);
+    expect(snap.report).not.toBeNull();
+    const cited = new Set(snap.report!.sections.flatMap((s) => s.sourceCapabilityIds));
+    for (const id of cited) {
+      expect(acquired.some((c) => c.id === id)).toBe(true);
+    }
+    expect(log.some((e) => e.type === "report.completed")).toBe(true);
   });
 
   it("records a failure as mission.status = failed", async () => {
@@ -478,6 +501,139 @@ describe("OrchestrationEngine (mock ports)", () => {
     for (const s of specialists) {
       expect(s.address).not.toBe(PRE_MINTED);
     }
+  });
+
+  it("trade phase: every specialist sells its findings to the Manager (inter-agent settles)", async () => {
+    const { store, engine, log } = setup();
+    const mission = newMission();
+    store.create(mission);
+
+    await engine.runMission(mission);
+
+    const snap = store.snapshot(mission.id)!;
+    const manager = snap.agents.find((a) => a.kind === "manager")!;
+    const specialists = snap.agents.filter((a) => a.kind === "specialist");
+    expect(specialists).toHaveLength(3); // Research, Writer, Trend Specialist
+
+    // One listing per specialist, each followed by the Manager's purchase.
+    const listed = log.filter((e) => e.type === "product.listed");
+    expect(listed).toHaveLength(3);
+    expect(new Set(listed.map((e) => (e.payload as { agentId: string }).agentId))).toEqual(
+      new Set(specialists.map((s) => s.id)),
+    );
+
+    // The Manager owns every work product; each carries the SELLER's agent id
+    // (the provenance the graph renders as money along the org edge).
+    const products = snap.capabilities.filter((c) => c.sellerAgentId !== null);
+    expect(products).toHaveLength(3);
+    for (const p of products) {
+      expect(p.ownerAgentId).toBe(manager.id);
+      expect(p.status).toBe("acquired");
+      expect(p.price).toBe("100000"); // $0.10 each
+      expect(p.paymentTxId).not.toBeNull();
+      expect(specialists.some((s) => s.id === p.sellerAgentId)).toBe(true);
+    }
+
+    // Buyer-side accounting: the Manager's budget paid for all three.
+    const managerAfter = snap.agents.find((a) => a.id === manager.id)!;
+    expect(managerAfter.budget.spent).toBe("300000");
+    expect(new Set(managerAfter.capabilityIds)).toEqual(new Set(products.map((p) => p.id)));
+
+    // Ordering: each listing precedes its purchase, and the whole trade phase
+    // runs after the work drains and before synthesis.
+    const firstListedSeq = listed[0]!.seq;
+    const acquiredProducts = log.filter(
+      (e) =>
+        e.type === "capability.acquired" &&
+        (e.payload as { sellerAgentId: string | null }).sellerAgentId !== null,
+    );
+    expect(acquiredProducts).toHaveLength(3);
+    expect(acquiredProducts[0]!.seq).toBeGreaterThan(firstListedSeq);
+    const synthesizingSeq = log.find((e) => e.type === "report.synthesizing")!.seq;
+    expect(acquiredProducts[2]!.seq).toBeLessThan(synthesizingSeq);
+  });
+
+  it("trade phase: the sold work product carries the seller's findings and purchased data", async () => {
+    const { store, events } = setup();
+    const ports = createMockPorts();
+    let seen: { sources: Array<{ capabilityId: string; buyerRole: string; data: unknown }> } | undefined;
+    const original = ports.reasoning.synthesizeReport.bind(ports.reasoning);
+    ports.reasoning.synthesizeReport = (input) => {
+      seen = input as typeof seen;
+      return original(input);
+    };
+    const engine = new OrchestrationEngine({
+      store,
+      events,
+      ports,
+      clock: fixedClock,
+      ids: countingIds(),
+    });
+    const mission = newMission();
+    store.create(mission);
+
+    await engine.runMission(mission);
+
+    const snap = store.snapshot(mission.id)!;
+    const research = snap.agents.find((a) => a.role === "Research Agent")!;
+    const researchProduct = snap.capabilities.find(
+      (c) => c.sellerAgentId === research.id,
+    )!;
+
+    // The Manager's purchased copy of the Research Agent's work product reached
+    // synthesis as a source, containing the findings AND the resold external
+    // payload with its original capability id (provenance survives resale).
+    const source = seen!.sources.find((s) => s.capabilityId === researchProduct.id)!;
+    expect(source.buyerRole).toBe("Manager Agent");
+    const data = source.data as {
+      seller: string;
+      findings: string;
+      purchasedSources: Array<{ capabilityId: string; name: string; data: unknown }>;
+    };
+    expect(data.seller).toBe("Research Agent");
+    expect(data.findings).toContain("Research complete");
+    expect(data.purchasedSources).toHaveLength(1);
+    expect(data.purchasedSources[0]!.capabilityId).toBe(research.capabilityIds[0]);
+    expect(data.purchasedSources[0]!.data).toMatchObject({
+      capability: "Premium Trend Data Feed",
+    });
+  });
+
+  it("trade phase: a specialist fired mid-mission is skipped — no pay for revoked authority", async () => {
+    const { store, events, engine, log } = setup();
+    const mission = newMission();
+    store.create(mission);
+
+    // Fire the Writer the moment it finishes its work (before the trade phase).
+    let fired: Promise<{ ok: boolean }> | undefined;
+    events.subscribe((e) => {
+      if (
+        e.type === "agent.updated" &&
+        e.payload.role === "Writer Agent" &&
+        e.payload.status === "idle" &&
+        !fired
+      ) {
+        fired = engine.fireAgent(mission.id, e.payload.id);
+      }
+    });
+
+    await engine.runMission(mission);
+    expect(fired).toBeDefined();
+    expect(await fired!).toEqual({ ok: true });
+
+    const snap = store.snapshot(mission.id)!;
+    expect(snap.mission.status).toBe("completed");
+
+    const writer = snap.agents.find((a) => a.role === "Writer Agent")!;
+    // The fired Writer never listed or sold anything; the other two did.
+    const listed = log.filter((e) => e.type === "product.listed");
+    expect(listed.some((e) => (e.payload as { agentId: string }).agentId === writer.id)).toBe(
+      false,
+    );
+    expect(listed).toHaveLength(2);
+    expect(snap.capabilities.some((c) => c.sellerAgentId === writer.id)).toBe(false);
+    // The mission still shipped its report from the remaining purchased parts.
+    expect(snap.report).not.toBeNull();
   });
 
   it("rogue beat (un-fired): the overspend is blocked by the budget-cap caveat and the mission completes", async () => {

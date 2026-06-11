@@ -84,6 +84,7 @@ function capability(p: Partial<Capability> & Pick<Capability, "id">): Capability
     ownerAgentId: "a1",
     name: "Premium Trend Data Feed",
     endpoint: "https://x402.mock/trends",
+    sellerAgentId: null,
     price: "4500000",
     status: "purchasing",
     failure: null,
@@ -341,6 +342,61 @@ describe("reduceAuthorityEvent", () => {
       expect(s.lastFailure?.seq).toBe(8);
       expect(s.lastFailure?.agentId).toBe("a2");
       expect(s.lastFailure?.code).toBe("authority-revoked");
+    });
+  });
+
+  describe("inter-agent purchases → trade pulse", () => {
+    it("records lastTrade when an acquired capability names a peer seller", () => {
+      const product = capability({
+        id: "c5",
+        ownerAgentId: "manager",
+        sellerAgentId: "specialist",
+        name: "Research Agent — findings",
+        price: "100000",
+        status: "acquired",
+      });
+      const s = reduce(emptyAuthorityGraphState(), event("capability.acquired", product, 9));
+
+      expect(s.capabilities.get("c5")?.sellerAgentId).toBe("specialist");
+      expect(s.lastTrade).toEqual({
+        seq: 9,
+        buyerAgentId: "manager",
+        sellerAgentId: "specialist",
+        amount: "100000",
+        capabilityName: "Research Agent — findings",
+      });
+    });
+
+    it("leaves lastTrade untouched for an external (sellerless) purchase", () => {
+      let s = reduce(
+        emptyAuthorityGraphState(),
+        event(
+          "capability.acquired",
+          capability({ id: "c1", ownerAgentId: "m", sellerAgentId: "sp", status: "acquired" }),
+          4,
+        ),
+      );
+      const before = s.lastTrade;
+      s = reduce(
+        s,
+        event("capability.acquired", capability({ id: "c2", status: "acquired" }), 5),
+      );
+      expect(s.lastTrade).toBe(before); // the external buy didn't overwrite it
+    });
+
+    it("folds product.listed without changing graph state (timeline-only beat)", () => {
+      const s0 = reduce(emptyAuthorityGraphState(), event("agent.spawned", agent({ id: "a1" }), 1));
+      const s1 = reduce(
+        s0,
+        event(
+          "product.listed",
+          { agentId: "a1", name: "Test Agent — findings", price: "100000", endpoint: "http://x" },
+          2,
+        ),
+      );
+      expect(s1.agents).toEqual(s0.agents);
+      expect(s1.capabilities.size).toBe(0);
+      expect(s1.lastTrade).toBeNull();
     });
   });
 

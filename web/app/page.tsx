@@ -37,6 +37,7 @@ export default function Home() {
     transactions,
     lastSpend,
     lastFailure,
+    lastTrade,
     report,
     reportStatus,
     connected,
@@ -113,6 +114,7 @@ export default function Home() {
             transactions={transactions}
             lastSpend={lastSpend}
             lastFailure={lastFailure}
+            lastTrade={lastTrade}
           />
           <Timeline events={timeline} />
           {artifactAvailable && artifactHidden && (

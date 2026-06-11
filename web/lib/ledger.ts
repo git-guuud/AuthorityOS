@@ -45,6 +45,11 @@ export interface SpendLine {
   at: string;
   capabilityName: string;
   buyerRole: string;
+  /**
+   * Non-null marks an INTER-AGENT purchase: the role of the peer agent whose
+   * work product this was — the settle paid that agent's own address.
+   */
+  sellerRole: string | null;
   /** Price paid (smallest token units). */
   price: string;
   status: string;
@@ -105,6 +110,7 @@ export function buildLedger(
       at: c.createdAt,
       capabilityName: c.name,
       buyerRole: roleOf(c.ownerAgentId),
+      sellerRole: c.sellerAgentId ? roleOf(c.sellerAgentId) : null,
       price: c.price,
       status: c.status,
       tx: txRef(c.paymentTxId, transactions),
@@ -204,6 +210,10 @@ export function artifactMarkdown(
     if (line.kind === "delegation") {
       out.push(
         `- **Delegation** ${line.fromRole} → ${line.toRole} · cap ${usdc(line.cap)} · ${line.status}${link}`,
+      );
+    } else if (line.sellerRole) {
+      out.push(
+        `- **x402 agent-to-agent** ${line.capabilityName} · ${line.buyerRole} paid ${line.sellerRole} · ${usdc(line.price)} · ${line.status}${link}`,
       );
     } else {
       out.push(

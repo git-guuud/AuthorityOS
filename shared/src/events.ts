@@ -28,6 +28,7 @@ export type AuthorityEventType =
   | "capability.purchasing"
   | "capability.acquired"
   | "capability.failed"
+  | "product.listed"
   | "budget.spent"
   | "report.synthesizing"
   | "report.completed"
@@ -56,6 +57,15 @@ export type AuthorityEvent =
   | BaseEvent<"capability.acquired", Capability>
   /** A purchase blocked by the budget-cap guardrail (status: "failed"). */
   | BaseEvent<"capability.failed", Capability>
+  /**
+   * An agent listed its work product for sale on the x402 marketplace
+   * (`payTo` = the agent's own address). The corresponding purchase arrives as
+   * a normal `capability.acquired` whose `sellerAgentId` is this agent.
+   */
+  | BaseEvent<
+      "product.listed",
+      { agentId: string; name: string; price: string; endpoint: string }
+    >
   | BaseEvent<
       "budget.spent",
       { agentId: string; amount: string; reason: string }

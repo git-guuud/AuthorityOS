@@ -163,11 +163,13 @@ function FireButton({
 
 function AgentDetail({
   agent,
+  agents,
   capabilities,
   missionId,
   delegations,
 }: {
   agent: Agent;
+  agents: Map<string, Agent>;
   capabilities: Map<string, Capability>;
   missionId?: string;
   delegations: Map<string, Delegation>;
@@ -181,6 +183,12 @@ function AgentDetail({
   const held = [...capabilities.values()].filter(
     (c) => c.ownerAgentId === agent.id,
   );
+  // Work products this agent SOLD to peers (inter-agent x402 settles paid to
+  // its own address) — its earnings, derived from the capability provenance.
+  const sold = [...capabilities.values()].filter(
+    (c) => c.sellerAgentId === agent.id && c.status === "acquired",
+  );
+  const earned = sold.reduce((sum, c) => sum + BigInt(c.price), 0n).toString();
 
   return (
     <div className="flex flex-col gap-4 text-xs">
@@ -204,6 +212,11 @@ function AgentDetail({
         <Row label="Remaining">
           <span className="text-active">{usdc(remaining)}</span>
         </Row>
+        {sold.length > 0 && (
+          <Row label="Earned (sold work)">
+            <span className="text-active">+{usdc(earned)}</span>
+          </Row>
+        )}
         <div className="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-edge">
           <div
             className="h-full rounded-full bg-spend transition-all"
@@ -225,6 +238,12 @@ function AgentDetail({
                 <span className="text-slate-200">{c.name}</span>
                 <span className="font-mono text-slate-400">{usdc(c.price)}</span>
               </div>
+              {c.sellerAgentId && (
+                <p className="mt-0.5 text-[10px] text-active">
+                  ⇄ bought from {agents.get(c.sellerAgentId)?.role ?? "a peer agent"}{" "}
+                  (x402 settled to its address)
+                </p>
+              )}
               <div className="mt-0.5 flex items-center justify-between text-[10px] text-slate-500">
                 <span className="font-mono">{c.endpoint}</span>
                 <span
@@ -244,6 +263,26 @@ function AgentDetail({
           ))
         )}
       </Section>
+
+      {sold.length > 0 && (
+        <Section title={`Work products sold (${sold.length})`}>
+          {sold.map((c) => (
+            <div
+              key={c.id}
+              className="flex items-center justify-between rounded-md border border-edge bg-canvas px-2 py-1.5"
+            >
+              <span className="min-w-0 truncate text-slate-200">{c.name}</span>
+              <span className="ml-2 shrink-0 font-mono text-active">
+                +{usdc(c.price)}
+              </span>
+            </div>
+          ))}
+          <p className="text-[9px] leading-relaxed text-slate-600">
+            Bought by a peer agent via x402 — the settle paid this agent&apos;s own
+            address.
+          </p>
+        </Section>
+      )}
 
       <Section title="Identity">
         <Row label="Address">
@@ -378,6 +417,7 @@ export function GraphDetailPanel({
       {agent && (
         <AgentDetail
           agent={agent}
+          agents={agents}
           capabilities={capabilities}
           missionId={missionId}
           delegations={delegations}

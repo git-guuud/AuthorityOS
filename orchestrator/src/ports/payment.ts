@@ -31,6 +31,33 @@ export interface PurchaseReceipt {
   data: unknown;
 }
 
+/** A work product an agent lists FOR SALE on the x402 marketplace. */
+export interface ListWorkProductParams {
+  missionId: string;
+  /** Address the SELLING agent controls — the x402 settle pays out here. */
+  sellerAddress: Address;
+  /** Display name, e.g. "Trend Specialist — findings". */
+  name: string;
+  description: string;
+  /** Listing price in atomic token units (USDC 6dp). */
+  price: TokenAmount;
+  /** The work product served to the buyer once the paywall settles. */
+  content: unknown;
+}
+
+export interface WorkProductListing {
+  /** The now-paywalled x402 endpoint a peer agent can purchase. */
+  endpoint: string;
+  price: TokenAmount;
+}
+
 export interface PaymentPort {
   purchaseCapability(params: PurchaseParams): Promise<PurchaseReceipt>;
+  /**
+   * List an agent's work product for sale behind a real x402 paywall, priced
+   * with a `payTo` the selling agent controls — the agent-to-agent half of the
+   * economy. A peer then buys it via the normal {@link purchaseCapability}
+   * path, so the settle moves USDC between agents along the org chart.
+   */
+  listWorkProduct(params: ListWorkProductParams): Promise<WorkProductListing>;
 }

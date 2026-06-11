@@ -13,6 +13,7 @@ import {
   type CapabilityDataSource,
   type DataSourceOptions,
 } from "./live.js";
+import { AgentProductRegistry, ProductValidationError } from "./products.js";
 
 /** CAIP-2 network id, e.g. `eip155:84532`. */
 type Network = `${string}:${string}`;
@@ -108,6 +109,61 @@ export function createCapabilityApp(config: CapabilityServerConfig): Express {
 
   app.get("/health", (_req, res) => {
     res.json({ ok: true, service: "authorityos-capabilities", network });
+  });
+
+  // ─── Agent work-product marketplace (agent-to-agent x402 economy) ──────────
+  // Specialists list their finished work for sale here; a peer agent (typically
+  // the Manager) buys it through the SAME x402 paywall machinery as the catalog
+  // above — but the `payTo` is an address the SELLING AGENT controls, so the
+  // on-chain settle moves USDC between agents, along the org chart.
+  const products = new AgentProductRegistry();
+
+  // Public marketplace catalog — discoverable like /capabilities.
+  app.get("/agent-products", (_req, res) => {
+    res.json(products.list().map((p) => ({ ...p, network })));
+  });
+
+  app.post("/agent-products", express.json(), (req, res) => {
+    let product;
+    try {
+      product = products.register(req.body);
+    } catch (err) {
+      if (err instanceof ProductValidationError) {
+        return res.status(400).json({ error: err.message });
+      }
+      throw err;
+    }
+
+    // Mount a real x402 paywall + the resource for this one product. Routes are
+    // compiled at middleware construction, so each listing gets its own tiny
+    // middleware sharing the already-registered resource server (one extra
+    // facilitator sync at most, lazily on first hit).
+    const productRoutes: RoutesConfig = {
+      [`GET ${product.route}`]: {
+        accepts: {
+          scheme: "exact",
+          price: product.priceUsd,
+          network,
+          payTo: product.payTo,
+          extra: { assetTransferMethod: "erc7710" },
+        },
+        description: product.description || `Agent work product: ${product.name}`,
+      },
+    };
+    app.get(
+      product.route,
+      paymentMiddleware(productRoutes, resourceServer, undefined, undefined, syncFacilitatorOnStart),
+      (_req2, res2) => {
+        res2.json(product.content);
+      },
+    );
+
+    console.log(
+      `[capabilities] agent product listed: "${product.name}" @ ${product.route} ` +
+        `(${product.priceUsd} → ${product.payTo})`,
+    );
+    const { content: _content, ...pub } = product;
+    res.status(201).json({ ...pub, network });
   });
 
   // Paywall everything below. The middleware returns 402 with payment

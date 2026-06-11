@@ -193,6 +193,13 @@ export interface Capability {
   name: string; // e.g. "Premium Trend Data Feed"
   /** The x402-paywalled endpoint that was paid for. */
   endpoint: string;
+  /**
+   * Non-null marks an INTER-AGENT purchase: the seller is a peer agent in the
+   * same mission (its work product, listed on the marketplace with a `payTo`
+   * the seller controls), so the x402 settle moved USDC along an org edge —
+   * the org chart acting as a payment network. Null for external capabilities.
+   */
+  sellerAgentId: string | null;
   price: TokenAmount;
   status: CapabilityStatus;
   /** Why the purchase was refused; null unless status is "failed". */

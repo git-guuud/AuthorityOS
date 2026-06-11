@@ -38,10 +38,13 @@ import type {
 } from "@x402/core/types";
 import type { Address, TokenAmount } from "@authorityos/shared";
 import type {
+  ListWorkProductParams,
   PaymentPort,
   PurchaseParams,
   PurchaseReceipt,
+  WorkProductListing,
 } from "../../ports/index.js";
+import { defaultCapabilitiesBaseUrl } from "../reasoning/core.js";
 
 type FetchLike = typeof fetch;
 
@@ -101,18 +104,28 @@ export interface RealPaymentConfig {
   network: string;
   /** Block-explorer tx base for a settled hash, e.g. "https://sepolia.basescan.org/tx/". */
   explorerTxBaseUrl?: string;
+  /**
+   * Base URL of the x402 marketplace (services/capabilities) where agents list
+   * their work products for sale. Defaults to the running seller
+   * ({@link defaultCapabilitiesBaseUrl}).
+   */
+  marketplaceBaseUrl?: string;
   /** Injected for tests; defaults to global fetch. */
   fetchImpl?: FetchLike;
 }
 
 export class RealPaymentAdapter implements PaymentPort {
   private readonly fetchImpl: FetchLike;
+  private readonly marketplaceBaseUrl: string;
 
   constructor(
     private readonly redemptions: RedemptionProvider,
     private readonly config: RealPaymentConfig,
   ) {
     this.fetchImpl = config.fetchImpl ?? fetch;
+    this.marketplaceBaseUrl = (
+      config.marketplaceBaseUrl ?? defaultCapabilitiesBaseUrl()
+    ).replace(/\/+$/, "");
   }
 
   async purchaseCapability(params: PurchaseParams): Promise<PurchaseReceipt> {
@@ -201,6 +214,53 @@ export class RealPaymentAdapter implements PaymentPort {
       },
     };
   }
+
+  /**
+   * List an agent's work product for sale on the marketplace
+   * (services/capabilities `POST /agent-products`). The marketplace mounts a
+   * real x402 paywall on the returned endpoint with `payTo` = the SELLING
+   * agent's address, so a peer's purchase settles USDC to the seller on-chain.
+   */
+  async listWorkProduct(
+    params: ListWorkProductParams,
+  ): Promise<WorkProductListing> {
+    const res = await this.fetchImpl(`${this.marketplaceBaseUrl}/agent-products`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        name: params.name,
+        description: params.description,
+        priceUsd: atomicUsdcToPriceUsd(params.price),
+        payTo: params.sellerAddress,
+        content: params.content,
+      }),
+    });
+    if (!res.ok) {
+      const body = await res.text().catch(() => "");
+      throw new Error(
+        `x402 marketplace: listing "${params.name}" failed HTTP ${res.status}` +
+          (body ? ` — ${body.slice(0, 200)}` : ""),
+      );
+    }
+    const { route } = (await res.json()) as { route?: string };
+    if (typeof route !== "string" || !route.startsWith("/")) {
+      throw new Error(
+        `x402 marketplace: listing "${params.name}" returned no route`,
+      );
+    }
+    return { endpoint: `${this.marketplaceBaseUrl}${route}`, price: params.price };
+  }
+}
+
+/**
+ * Atomic USDC (6dp bigint-string) → an x402 "$" price string, exactly
+ * (no float math): 100000 → "$0.1", 250000 → "$0.25", 1000000 → "$1".
+ */
+export function atomicUsdcToPriceUsd(price: TokenAmount): string {
+  const p = BigInt(price);
+  const whole = p / 1_000_000n;
+  const frac = (p % 1_000_000n).toString().padStart(6, "0").replace(/0+$/, "");
+  return frac ? `$${whole}.${frac}` : `$${whole}`;
 }
 
 /**

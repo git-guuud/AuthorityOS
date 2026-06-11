@@ -73,7 +73,19 @@ function describe(
     case "capability.purchasing":
       return { tone: "spend", title: `Buying ${event.payload.name}`, detail: usdc(event.payload.price) };
     case "capability.acquired":
-      return { tone: "active", title: `Acquired ${event.payload.name}`, detail: usdc(event.payload.price) };
+      return event.payload.sellerAgentId
+        ? {
+            tone: "active",
+            title: `Bought ${event.payload.name} from ${roleOf(event.payload.sellerAgentId)}`,
+            detail: `${usdc(event.payload.price)} settled to the selling agent`,
+          }
+        : { tone: "active", title: `Acquired ${event.payload.name}`, detail: usdc(event.payload.price) };
+    case "product.listed":
+      return {
+        tone: "spend",
+        title: `${roleOf(event.payload.agentId)} listed ${event.payload.name}`,
+        detail: `for sale at ${usdc(event.payload.price)} (x402 marketplace)`,
+      };
     case "capability.failed":
       return {
         tone: "revoke",

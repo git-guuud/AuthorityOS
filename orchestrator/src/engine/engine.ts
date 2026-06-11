@@ -110,6 +110,14 @@ const ROGUE_OVERSPEND_NAME = "Institutional Data Archive (bulk)";
 /** The in-budget purchase the FIRED rogue attempts — blocked by revocation. */
 const ROGUE_RETRY_NAME = "Premium Trend Data Feed";
 
+/**
+ * Flat marketplace price each specialist's work product lists at ($0.10 USDC).
+ * Deliberately small: the inter-agent economy's point is the mechanism (a real
+ * x402 settle between agents, bounded by the buyer's delegated cap), not the
+ * amounts.
+ */
+const WORK_PRODUCT_PRICE: TokenAmount = "100000";
+
 function makeBudget(allocated: TokenAmount, spent: TokenAmount = "0"): Budget {
   return {
     allocated,
@@ -214,11 +222,21 @@ export class OrchestrationEngine {
     const rogueAgentId = opts.rogueBeat ? work.at(-1)?.agent.id : undefined;
 
     // Each agent executes its action plan; spawned sub-agents join the queue.
+    // Finished workers are retained — their summaries become the work products
+    // they sell in the trade phase below.
+    const completed: Array<{ agent: Agent; objective: string; summary: string }> = [];
     while (work.length > 0) {
       const { agent, objective } = work.shift()!;
-      const spawned = await this.runAgentActions(state, agent, objective);
-      work.push(...spawned);
+      const result = await this.runAgentActions(state, agent, objective);
+      work.push(...result.spawned);
+      completed.push({ agent, objective, summary: result.summary });
     }
+
+    // Agent-to-agent x402 economy: every finished specialist LISTS its work
+    // product on the marketplace (payTo = its own address) and the Manager BUYS
+    // it from its delegated budget — so the report below is assembled from
+    // purchased parts and every inter-agent settle moves USDC along an org edge.
+    await this.tradeWorkProducts(state, manager, completed);
 
     // Rogue beat (demo): the rogue overspends (caveat blocks it), then waits to
     // be fired; the rest of the lifecycle continues regardless of the outcome.
@@ -297,16 +315,21 @@ export class OrchestrationEngine {
   }
 
   /**
-   * Run one agent's reasoning-decided actions. Returns any sub-agents it spawned
-   * (so the caller can run their action plans too).
+   * Run one agent's reasoning-decided actions. Returns any sub-agents it
+   * spawned (so the caller can run their action plans too) plus the agent's
+   * closing summary — the findings it later sells as its work product.
    */
   private async runAgentActions(
     state: MissionState,
     agent: Agent,
     objective: string,
-  ): Promise<Array<{ agent: Agent; objective: string }>> {
+  ): Promise<{
+    spawned: Array<{ agent: Agent; objective: string }>;
+    summary: string;
+  }> {
     const { ports, clock } = this.deps;
     const spawned: Array<{ agent: Agent; objective: string }> = [];
+    let summary = "";
 
     const actions = await ports.reasoning.planAgentActions({
       agentRole: agent.role,
@@ -352,13 +375,90 @@ export class OrchestrationEngine {
         }
 
         case "report-done":
+          summary = action.summary;
           this.updateAgent(state, agent.id, { status: "idle" });
           break;
       }
       await clock.sleep(300);
     }
 
-    return spawned;
+    return { spawned, summary };
+  }
+
+  /**
+   * The trade phase — coordination via prices, bounded by the delegation chain.
+   * Each finished specialist packages its work (its closing findings + the
+   * payloads it purchased) and lists it on the x402 marketplace with a `payTo`
+   * it controls; the Manager then buys every listing through the SAME
+   * buyCapability path as an external purchase, so the redemption chain still
+   * roots at the user's EOA and the buyer's budget-cap caveat still bounds the
+   * spend — but the settle pays a peer agent. Resilient per seller: a failed
+   * listing/purchase is logged (or recorded as a failed capability) and the
+   * rest of the trade — and the mission — continues.
+   */
+  private async tradeWorkProducts(
+    state: MissionState,
+    manager: Agent,
+    workers: Array<{ agent: Agent; objective: string; summary: string }>,
+  ): Promise<void> {
+    const { ports, clock } = this.deps;
+
+    for (const { agent, objective, summary } of workers) {
+      const seller = state.agents.get(agent.id);
+      // A fired (revoked) agent doesn't get paid — its authority is gone.
+      if (!seller || this.authorityRevoked(state, seller.id)) continue;
+
+      const name = `${seller.role} — findings`;
+      // The work product: the specialist's own findings, plus the purchased
+      // payloads they were built from (with their capability ids, so even the
+      // resold data keeps its provenance).
+      const content = {
+        product: name,
+        seller: seller.role,
+        objective,
+        findings: summary,
+        purchasedSources: seller.capabilityIds
+          .map((id) => state.capabilities.get(id))
+          .filter((c): c is Capability => !!c && c.status === "acquired")
+          .map((c) => ({
+            capabilityId: c.id,
+            name: c.name,
+            data: state.capabilityData.get(c.id) ?? null,
+          })),
+      };
+
+      try {
+        const listing = await ports.payment.listWorkProduct({
+          missionId: state.mission.id,
+          sellerAddress: requireAddress(seller),
+          name,
+          description: `Work product sold by the ${seller.role}: ${objective}`,
+          price: WORK_PRODUCT_PRICE,
+          content,
+        });
+        this.publish(state, "product.listed", {
+          agentId: seller.id,
+          name,
+          price: listing.price,
+          endpoint: listing.endpoint,
+        });
+        await clock.sleep(300);
+
+        // The Manager buys it — a real x402 settle between agents.
+        await this.buyCapability(state, manager, {
+          name,
+          endpoint: listing.endpoint,
+          price: listing.price,
+          sellerAgentId: seller.id,
+        });
+      } catch (err) {
+        console.warn(
+          `[engine] work-product trade failed for ${seller.role} (mission continues):`,
+          err,
+        );
+      }
+      await clock.sleep(300);
+    }
   }
 
   /**
@@ -619,7 +719,7 @@ export class OrchestrationEngine {
   private failCapability(
     state: MissionState,
     agent: Agent,
-    action: { name: string; endpoint: string; price: TokenAmount },
+    action: { name: string; endpoint: string; price: TokenAmount; sellerAgentId?: string },
     failure: CapabilityFailure,
   ): void {
     const failed: Capability = {
@@ -628,6 +728,7 @@ export class OrchestrationEngine {
       ownerAgentId: agent.id,
       name: action.name,
       endpoint: action.endpoint,
+      sellerAgentId: action.sellerAgentId ?? null,
       price: action.price,
       status: "failed",
       failure,
@@ -639,11 +740,15 @@ export class OrchestrationEngine {
     console.warn(`[engine] purchase blocked (${failure.code}): ${failure.detail}`);
   }
 
-  /** Buy a capability via x402 and charge it against the agent's budget. */
+  /**
+   * Buy a capability via x402 and charge it against the agent's budget.
+   * `sellerAgentId` marks an inter-agent purchase (a peer's listed work
+   * product) — the same payment path, but the settle pays the selling agent.
+   */
   private async buyCapability(
     state: MissionState,
     agent: Agent,
-    action: { name: string; endpoint: string; price: TokenAmount },
+    action: { name: string; endpoint: string; price: TokenAmount; sellerAgentId?: string },
   ): Promise<void> {
     const { ports, clock, ids } = this.deps;
     const now = clock.now();
@@ -693,6 +798,7 @@ export class OrchestrationEngine {
       ownerAgentId: agent.id,
       name: action.name,
       endpoint: action.endpoint,
+      sellerAgentId: action.sellerAgentId ?? null,
       price: action.price,
       status: "purchasing",
       failure: null,

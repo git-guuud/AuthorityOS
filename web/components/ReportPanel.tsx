@@ -113,7 +113,9 @@ function LedgerRow({ line }: { line: LedgerLine }) {
         </span>
         <span className="block text-[10px] text-slate-500">
           {isSpend
-            ? `x402 purchase · ${line.buyerRole}${blocked ? " · blocked by budget-cap caveat" : ""}`
+            ? line.sellerRole
+              ? `x402 agent-to-agent · ${line.buyerRole} paid ${line.sellerRole}${blocked ? " · blocked" : ""}`
+              : `x402 purchase · ${line.buyerRole}${blocked ? " · blocked by budget-cap caveat" : ""}`
             : `delegation · ${line.caveats.map((c) => c.type).join(", ") || "no caveats"} · ${line.status}`}
         </span>
       </span>

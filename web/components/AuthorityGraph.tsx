@@ -15,7 +15,7 @@ import type {
   Transaction,
 } from "@authorityos/shared";
 import { GraphDetailPanel, type GraphSelection } from "./GraphDetailPanel";
-import type { FailurePulse, SpendPulse } from "@/lib/useAuthorityGraph";
+import type { FailurePulse, SpendPulse, TradePulse } from "@/lib/useAuthorityGraph";
 
 const KIND_ACCENT: Record<Agent["kind"], string> = {
   root: "#34d399",
@@ -25,6 +25,7 @@ const KIND_ACCENT: Record<Agent["kind"], string> = {
 
 const SPEND_COLOR = "#f59e0b"; // matches tailwind `spend`
 const REVOKE_COLOR = "#ef4444"; // matches tailwind `revoke`
+const TRADE_COLOR = "#34d399"; // matches tailwind `active` — money paid to a peer agent
 
 function depthOf(agent: Agent, byId: Map<string, Agent>): number {
   let depth = 0;
@@ -106,24 +107,27 @@ function delegationEdge(
   selected: boolean,
   pulsing: boolean,
   failing: FailurePulse | null,
+  trading: TradePulse | null,
 ): Edge {
   const revoked = d.status === "revoked";
   const pending = d.status === "pending";
   const stroke = failing
     ? REVOKE_COLOR
-    : pulsing
-      ? SPEND_COLOR
-      : revoked
-        ? REVOKE_COLOR
-        : "#7c5cff";
+    : trading
+      ? TRADE_COLOR
+      : pulsing
+        ? SPEND_COLOR
+        : revoked
+          ? REVOKE_COLOR
+          : "#7c5cff";
   return {
     id: d.id,
     source: d.fromAgentId,
     target: d.toAgentId,
-    animated: pending || pulsing || !!failing,
+    animated: pending || pulsing || !!failing || !!trading,
     style: {
       stroke,
-      strokeWidth: failing ? 3.5 : pulsing ? 3 : selected ? 2.5 : 1.5,
+      strokeWidth: failing || trading ? 3.5 : pulsing ? 3 : selected ? 2.5 : 1.5,
       strokeDasharray: revoked && !failing ? "4 4" : undefined,
       opacity: revoked && !failing ? 0.4 : 1,
       transition: "stroke 0.2s, stroke-width 0.2s",
@@ -132,13 +136,21 @@ function delegationEdge(
       ? failing.code === "authority-revoked"
         ? "✕ authority revoked"
         : "✕ blocked by caveat"
-      : pulsing
-        ? `− ${(Number(d.budgetCap) / 1e6).toFixed(0)} USDC`
-        : `${(Number(d.budgetCap) / 1e6).toFixed(0)} USDC`,
+      : trading
+        ? `$ ${(Number(trading.amount) / 1e6).toFixed(2)} paid · sold work ↑`
+        : pulsing
+          ? `− ${(Number(d.budgetCap) / 1e6).toFixed(0)} USDC`
+          : `${(Number(d.budgetCap) / 1e6).toFixed(0)} USDC`,
     labelStyle: {
-      fill: failing ? REVOKE_COLOR : pulsing ? SPEND_COLOR : "#94a3b8",
+      fill: failing
+        ? REVOKE_COLOR
+        : trading
+          ? TRADE_COLOR
+          : pulsing
+            ? SPEND_COLOR
+            : "#94a3b8",
       fontSize: 10,
-      fontWeight: failing ? 600 : undefined,
+      fontWeight: failing || trading ? 600 : undefined,
     },
     labelBgStyle: { fill: "#0b0f1a" },
   };
@@ -152,6 +164,7 @@ export function AuthorityGraph({
   transactions,
   lastSpend,
   lastFailure,
+  lastTrade,
 }: {
   missionId?: string;
   agents: Map<string, Agent>;
@@ -160,12 +173,17 @@ export function AuthorityGraph({
   transactions: Map<string, Transaction>;
   lastSpend: SpendPulse | null;
   lastFailure: FailurePulse | null;
+  lastTrade: TradePulse | null;
 }) {
   const [selection, setSelection] = useState<GraphSelection | null>(null);
   const [pulsingEdgeId, setPulsingEdgeId] = useState<string | null>(null);
   const [failingEdge, setFailingEdge] = useState<{
     edgeId: string;
     pulse: FailurePulse;
+  } | null>(null);
+  const [tradingEdge, setTradingEdge] = useState<{
+    edgeId: string;
+    pulse: TradePulse;
   } | null>(null);
 
   // When a spend lands, pulse the active delegation edge feeding that agent.
@@ -197,6 +215,30 @@ export function AuthorityGraph({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [lastFailure?.seq]);
 
+  // When an agent pays a PEER agent (a work product bought on the marketplace),
+  // pulse the org edge connecting buyer and seller green — money flowing along
+  // the org chart, the agent-to-agent economy's visible beat.
+  useEffect(() => {
+    if (!lastTrade) return;
+    const edge =
+      [...delegations.values()].find(
+        (d) =>
+          (d.fromAgentId === lastTrade.buyerAgentId &&
+            d.toAgentId === lastTrade.sellerAgentId) ||
+          (d.fromAgentId === lastTrade.sellerAgentId &&
+            d.toAgentId === lastTrade.buyerAgentId),
+      ) ??
+      // Buyer and seller aren't direct neighbors (e.g. a sub-agent's product):
+      // fall back to the seller's inbound authority edge.
+      [...delegations.values()].find((d) => d.toAgentId === lastTrade.sellerAgentId);
+    if (!edge) return;
+    setTradingEdge({ edgeId: edge.id, pulse: lastTrade });
+    const t = setTimeout(() => setTradingEdge(null), 2200);
+    return () => clearTimeout(t);
+    // Re-run per distinct trade (seq), not on every delegation-map change.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [lastTrade?.seq]);
+
   const { nodes, edges } = useMemo(() => {
     const list = [...agents.values()];
     const pos = layout(list);
@@ -213,10 +255,11 @@ export function AuthorityGraph({
         selection?.kind === "edge" && selection.id === d.id,
         pulsingEdgeId === d.id,
         failingEdge?.edgeId === d.id ? failingEdge.pulse : null,
+        tradingEdge?.edgeId === d.id ? tradingEdge.pulse : null,
       ),
     );
     return { nodes, edges };
-  }, [agents, delegations, selection, pulsingEdgeId, failingEdge]);
+  }, [agents, delegations, selection, pulsingEdgeId, failingEdge, tradingEdge]);
 
   if (nodes.length === 0) {
     return (

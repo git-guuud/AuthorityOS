@@ -43,6 +43,26 @@ Config (repo-root `.env`): `CAPABILITIES_PORT` (4402), `CAPABILITIES_PAYTO`
 (seller address), `X402_FACILITATOR_URL`, `X402_NETWORK` / `CHAIN_ID`,
 `PAYMENT_TOKEN_ADDRESS` (the `$` price resolves to this USDC token).
 
+## Agent work-product marketplace (`src/products.ts`)
+
+The agent-to-agent half of the x402 economy: a mission specialist registers its
+finished work product here at runtime and the service mounts a **real x402
+paywall** in front of it — same machinery as the catalog, but the `payTo` is an
+address **the selling agent controls**, so a peer's purchase settles USDC
+between agents, along the org chart.
+
+```bash
+curl -X POST localhost:4402/agent-products -H 'content-type: application/json' \
+  -d '{"name":"Research Agent — findings","priceUsd":"$0.1",
+       "payTo":"0x<the selling agent>","content":{"findings":"..."}}'
+# → 201 { id, route: "/agent-products/research-agent-findings-1", ... }
+curl -i localhost:4402/agent-products/research-agent-findings-1  # → 402, payTo = the agent
+```
+
+Registrations are validated (name, `$` price string, address-shaped `payTo`,
+content present) and held in-memory — the same demo-scoped durability as the
+orchestrator's store.
+
 ## Endpoints
 
 | Route | Paywall | Returns |
@@ -51,6 +71,9 @@ Config (repo-root `.env`): `CAPABILITIES_PORT` (4402), `CAPABILITIES_PAYTO`
 | `GET /health` | none | `{ ok, service, network }` |
 | `GET /capabilities/trend-data` | **402** ($0.50) | Premium Trend Data Feed — live top-asset prices + 24h/7d momentum (CoinGecko) |
 | `GET /capabilities/analytics` | **402** ($0.25) | Market Analytics — live total DeFi TVL, 30d/1y growth, top chains (DefiLlama) |
+| `GET /agent-products` | none | marketplace catalog (no content leaked) |
+| `POST /agent-products` | none | register a work product → mounts its paywalled route |
+| `GET /agent-products/:id` | **402** (listing price) | the work product, paid to the **selling agent's** address |
 
 ## What's verified
 
@@ -66,3 +89,9 @@ Config (repo-root `.env`): `CAPABILITIES_PORT` (4402), `CAPABILITIES_PAYTO`
 - ✅ **Live work product** — `live.test.ts` covers the upstream reshaping,
   fresh-TTL caching, timeout, and the labeled stale fallback (fake fetch,
   offline).
+- ✅ **Agent marketplace** — `app.test.ts` covers registration → catalog →
+  402 (priced to the agent's `payTo`) → a **full paid round-trip** on the
+  dynamically mounted route (verify + settle via a stub facilitator), plus
+  validation rejections. Live-probed: a runtime registration against the real
+  MetaMask facilitator produced a 402 demanding `100000` USDC to the agent's
+  address via `erc7710`.

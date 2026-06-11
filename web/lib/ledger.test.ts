@@ -56,6 +56,7 @@ function capability(
     missionId: "m1",
     name: "Premium Trend Data Feed",
     endpoint: "http://seller.test/capabilities/trend-data",
+    sellerAgentId: null,
     price: "500000",
     status: "acquired",
     failure: null,
@@ -179,6 +180,31 @@ describe("buildLedger", () => {
     // c1 acquired (0.50), c2 failed (99 — excluded).
     expect(ledgerTotalSpent(ledger)).toBe("500000");
   });
+
+  it("labels an inter-agent purchase with the selling agent's role", () => {
+    const { agents, delegations, capabilities, transactions } = maps();
+    capabilities.set(
+      "c3",
+      capability({
+        id: "c3",
+        ownerAgentId: "a_mgr",
+        sellerAgentId: "a_res",
+        name: "Research Agent — findings",
+        price: "100000",
+        paymentTxId: "tx_c1",
+        createdAt: "2026-06-11T00:00:05.000Z",
+      }),
+    );
+    const ledger = buildLedger(agents, delegations, capabilities, transactions);
+    const trade = ledger.find((l) => l.id === "c3")!;
+    if (trade.kind !== "spend") throw new Error("expected spend line");
+    expect(trade.buyerRole).toBe("Manager Agent");
+    expect(trade.sellerRole).toBe("Research Agent");
+    // External purchases stay sellerless.
+    const external = ledger.find((l) => l.id === "c1")!;
+    if (external.kind !== "spend") throw new Error("expected spend line");
+    expect(external.sellerRole).toBeNull();
+  });
 });
 
 describe("resolveSources", () => {
@@ -228,5 +254,35 @@ describe("artifactMarkdown", () => {
     expect(md).toContain("**x402 purchase** Premium Trend Data Feed · Research Agent · 0.50 USDC · acquired — [tx](https://sepolia.basescan.org/tx/0xabc)");
     expect(md).toContain("**x402 purchase** Overpriced Oracle · Research Agent · 99.00 USDC · failed");
     expect(md).toContain("Total settled: 0.50 USDC");
+  });
+
+  it("labels inter-agent purchases distinctly (the agent-to-agent economy)", () => {
+    const { agents, delegations, capabilities, transactions } = maps();
+    capabilities.set(
+      "c3",
+      capability({
+        id: "c3",
+        ownerAgentId: "a_mgr",
+        sellerAgentId: "a_res",
+        name: "Research Agent — findings",
+        price: "100000",
+        paymentTxId: "tx_c1",
+        createdAt: "2026-06-11T00:00:05.000Z",
+      }),
+    );
+    const ledger = buildLedger(agents, delegations, capabilities, transactions);
+    const report: MissionReport = {
+      missionId: "m1",
+      authorAgentId: "a_mgr",
+      title: "T",
+      summary: "S",
+      sections: [{ heading: "H", body: "B", sourceCapabilityIds: ["c3"] }],
+      createdAt: AT,
+    };
+
+    const md = artifactMarkdown(report, ledger, capabilities, agents, transactions);
+    expect(md).toContain(
+      "**x402 agent-to-agent** Research Agent — findings · Manager Agent paid Research Agent · 0.10 USDC · acquired",
+    );
   });
 });

@@ -38,6 +38,20 @@ export interface FailurePulse {
   code: "budget-cap-exceeded" | "authority-revoked" | null;
 }
 
+/**
+ * A transient "an agent just paid a peer agent" signal — an INTER-AGENT x402
+ * settle (a work product bought on the marketplace). The graph pulses the org
+ * edge between buyer and seller green: money flowing along the org chart.
+ * Keyed by `seq` like {@link SpendPulse}.
+ */
+export interface TradePulse {
+  seq: number;
+  buyerAgentId: string;
+  sellerAgentId: string;
+  amount: string;
+  capabilityName: string;
+}
+
 export interface AuthorityGraphState {
   mission: Mission | null;
   agents: Map<string, Agent>;
@@ -50,6 +64,8 @@ export interface AuthorityGraphState {
   lastSpend: SpendPulse | null;
   /** Latest refused purchase, drives the red edge flash; null until one fails. */
   lastFailure: FailurePulse | null;
+  /** Latest inter-agent settle, drives the green money-along-the-edge pulse. */
+  lastTrade: TradePulse | null;
   /** The mission's synthesized research report (the artifact), once completed. */
   report: MissionReport | null;
   /** Report synthesis lifecycle: idle until the Manager starts writing. */
@@ -65,6 +81,7 @@ const empty = (): AuthorityGraphState => ({
   transactions: new Map(),
   lastSpend: null,
   lastFailure: null,
+  lastTrade: null,
   report: null,
   reportStatus: "idle",
   connected: false,
@@ -85,6 +102,7 @@ function seedFromSnapshot(snap: MissionSnapshot): AuthorityGraphState {
     transactions: new Map(snap.transactions.map((t) => [t.id, t])),
     lastSpend: null,
     lastFailure: null,
+    lastTrade: null,
     report: snap.report ?? null,
     reportStatus: snap.report ? "completed" : "idle",
     connected: false,
@@ -128,12 +146,31 @@ function reduce(
       if (d) delegations.set(d.id, { ...d, status: "revoked" });
       return { ...state, delegations };
     }
-    case "capability.purchasing":
-    case "capability.acquired": {
+    case "capability.purchasing": {
       const capabilities = new Map(state.capabilities);
       capabilities.set(event.payload.id, event.payload);
       return { ...state, capabilities };
     }
+    case "capability.acquired": {
+      const capabilities = new Map(state.capabilities);
+      capabilities.set(event.payload.id, event.payload);
+      // A non-null seller marks an inter-agent settle (a peer's work product) —
+      // pulse the org edge between buyer and seller green.
+      const lastTrade = event.payload.sellerAgentId
+        ? {
+            seq: event.seq,
+            buyerAgentId: event.payload.ownerAgentId,
+            sellerAgentId: event.payload.sellerAgentId,
+            amount: event.payload.price,
+            capabilityName: event.payload.name,
+          }
+        : state.lastTrade;
+      return { ...state, capabilities, lastTrade };
+    }
+    // The listing itself changes no graph state (the purchase that follows
+    // does); the timeline renders it as its own beat.
+    case "product.listed":
+      return state;
     case "capability.failed": {
       const capabilities = new Map(state.capabilities);
       capabilities.set(event.payload.id, event.payload);
@@ -239,6 +276,7 @@ export function useAuthorityGraph(missionId?: string): AuthorityGraphState {
       "capability.purchasing",
       "capability.acquired",
       "capability.failed",
+      "product.listed",
       "budget.spent",
       "report.synthesizing",
       "report.completed",

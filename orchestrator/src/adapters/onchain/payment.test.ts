@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { getAddress } from "viem";
 import {
   RealPaymentAdapter,
+  atomicUsdcToPriceUsd,
   isRedemptionProvider,
   type RedemptionContext,
   type RedemptionProvider,
@@ -258,6 +259,80 @@ describe("RealPaymentAdapter (x402 buyer — Option A)", () => {
     });
     expect(receipt.tx.explorerUrl).toBeNull();
     expect(receipt.tx.hash).toBe(SETTLE_HASH);
+  });
+});
+
+describe("RealPaymentAdapter.listWorkProduct (agent-to-agent marketplace)", () => {
+  const SELLER = getAddress("0x3333333333333333333333333333333333333333");
+
+  it("POSTs the listing to the marketplace and returns the paywalled endpoint", async () => {
+    const requests: Array<{ url: string; init?: RequestInit }> = [];
+    const impl = vi.fn(async (input: string | URL, init?: RequestInit) => {
+      requests.push({ url: String(input), init });
+      return new Response(
+        JSON.stringify({ id: "findings-1", route: "/agent-products/findings-1" }),
+        { status: 201, headers: { "content-type": "application/json" } },
+      );
+    });
+    const adapter = new RealPaymentAdapter(fakeRedemptions(), {
+      network: NETWORK,
+      marketplaceBaseUrl: "https://caps.example/",
+      fetchImpl: impl as unknown as typeof fetch,
+    });
+
+    const listing = await adapter.listWorkProduct({
+      missionId: "m1",
+      sellerAddress: SELLER,
+      name: "Trend Specialist — findings",
+      description: "Deep-dive trend findings",
+      price: "100000",
+      content: { findings: "the work" },
+    });
+
+    expect(listing).toEqual({
+      endpoint: "https://caps.example/agent-products/findings-1",
+      price: "100000",
+    });
+    expect(requests).toHaveLength(1);
+    expect(requests[0]!.url).toBe("https://caps.example/agent-products");
+    const body = JSON.parse(String(requests[0]!.init?.body));
+    // payTo is the SELLING AGENT's own address; price converts to a "$" string.
+    expect(body).toEqual({
+      name: "Trend Specialist — findings",
+      description: "Deep-dive trend findings",
+      priceUsd: "$0.1",
+      payTo: SELLER,
+      content: { findings: "the work" },
+    });
+  });
+
+  it("throws when the marketplace rejects the listing", async () => {
+    const impl = vi.fn(
+      async () => new Response(JSON.stringify({ error: "bad payTo" }), { status: 400 }),
+    );
+    const adapter = new RealPaymentAdapter(fakeRedemptions(), {
+      network: NETWORK,
+      marketplaceBaseUrl: "https://caps.example",
+      fetchImpl: impl as unknown as typeof fetch,
+    });
+    await expect(
+      adapter.listWorkProduct({
+        missionId: "m1",
+        sellerAddress: SELLER,
+        name: "x",
+        description: "",
+        price: "100000",
+        content: {},
+      }),
+    ).rejects.toThrow(/listing "x" failed HTTP 400/i);
+  });
+
+  it("converts atomic USDC to exact $ price strings (no float math)", () => {
+    expect(atomicUsdcToPriceUsd("100000")).toBe("$0.1");
+    expect(atomicUsdcToPriceUsd("250000")).toBe("$0.25");
+    expect(atomicUsdcToPriceUsd("1500000")).toBe("$1.5");
+    expect(atomicUsdcToPriceUsd("1000000")).toBe("$1");
+    expect(atomicUsdcToPriceUsd("1")).toBe("$0.000001");
   });
 });
 

@@ -51,6 +51,7 @@ const EVENT_TYPES: AuthorityEvent["type"][] = [
   "capability.purchasing",
   "capability.acquired",
   "capability.failed",
+  "product.listed",
   "budget.spent",
   "report.synthesizing",
   "report.completed",

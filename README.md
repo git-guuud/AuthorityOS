@@ -282,6 +282,15 @@ Per the project's discipline, the line is drawn explicitly:
   claims came from. The web renders it beside a **cost & authority ledger** where
   every delegation and spend links to BaseScan. Under the mock reasoning provider
   the report content is deterministic and labeled `[MOCK]`.
+- **Real (agent-to-agent economy):** specialists **sell their work to each other**.
+  Each finished specialist lists its work product (its findings + the data it bought)
+  on the capability service's marketplace (`POST /agent-products`) behind a real x402
+  paywall whose `payTo` is **the selling agent's own address**; the Manager buys every
+  product through the same delegated-redemption path (chain still roots at the user's
+  EOA, still bounded by the buyer's budget-cap caveat), so each settle moves USDC
+  *between agents* along the org chart. The report is assembled from these purchased
+  parts; inter-agent settles render as green money-pulses on the org edges and as
+  `agent-to-agent` lines in the ledger.
 - **Mocked (default):** every port runs against a deterministic stub until you set its
   `*_PROVIDER=real`. Mocked transactions render a visible "mocked" badge in the UI.
 
