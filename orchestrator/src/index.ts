@@ -31,18 +31,18 @@ const PAYMENT_TOKEN_ADDRESS = process.env.PAYMENT_TOKEN_ADDRESS ?? "";
  * engine collapses every mission to root → Manager → one buy → dissolve, with the
  * Manager as the sole buyer, so the redemption chain is exactly the browser-granted
  * ERC-7715 root permission (the account model the facilitator accepts). The Manager
- * buys the seller's premium trend-data feed ($0.50). Off by default — the normal
+ * buys one CoinGecko proxy call ($0.05). Off by default — the normal
  * multi-agent lifecycle is unchanged.
  */
 const SINGLE_HOP_PROOF = process.env.SINGLE_HOP_PROOF === "1";
-const PROOF_CAPABILITY_NAME = "Premium Trend Data Feed";
+const PROOF_CAPABILITY_NAME = "CoinGecko market data";
 function singleHopProofOptions(): Pick<RunMissionOptions, "singleHopProof"> {
   if (!SINGLE_HOP_PROOF) return {};
   return {
     singleHopProof: {
       name: PROOF_CAPABILITY_NAME,
       endpoint: capabilityEndpoint(defaultCapabilitiesBaseUrl(), PROOF_CAPABILITY_NAME),
-      price: "500000", // $0.50 USDC (6dp) — the seller's trend-data price
+      price: "50000", // $0.05 USDC (6dp) — the proxy's flat per-call price
     },
   };
 }

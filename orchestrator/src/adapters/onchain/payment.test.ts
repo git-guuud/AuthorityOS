@@ -17,7 +17,7 @@ import {
  */
 
 const NETWORK = "eip155:84532";
-const ENDPOINT = "https://caps.example/capabilities/trend-data";
+const ENDPOINT = "https://caps.example/coingecko/coins/markets";
 const USDC = getAddress("0x036CbD53842c5426634e7929541eC2318f3dCF7e");
 const PAYTO = getAddress("0x1111111111111111111111111111111111111111");
 const DELEGATOR = getAddress("0x2222222222222222222222222222222222222222");
@@ -80,7 +80,7 @@ function paidResponse(success = true): Response {
     payer: DELEGATOR,
     ...(success ? {} : { errorReason: "insufficient_funds" }),
   };
-  return new Response(JSON.stringify({ capability: "trend-data", signals: [1, 2, 3] }), {
+  return new Response(JSON.stringify({ provider: "CoinGecko", endpoint: "coins/markets", data: [1, 2, 3] }), {
     status: 200,
     headers: {
       "PAYMENT-RESPONSE": b64(settle),
@@ -114,14 +114,14 @@ describe("RealPaymentAdapter (x402 buyer — Option A)", () => {
     const receipt = await adapter.purchaseCapability({
       missionId: "m1",
       buyerAddress: "0x9999999999999999999999999999999999999999",
-      name: "Premium Trend Data Feed",
+      name: "CoinGecko market data",
       endpoint: ENDPOINT,
       maxPrice: "500000",
     });
 
     // Price comes from the challenge; data is the seller's resource body.
     expect(receipt.price).toBe("500000");
-    expect(receipt.data).toMatchObject({ capability: "trend-data" });
+    expect(receipt.data).toMatchObject({ provider: "CoinGecko", endpoint: "coins/markets" });
 
     // A real on-chain settlement — not a stub.
     expect(receipt.tx.mocked).toBe(false);
@@ -151,7 +151,7 @@ describe("RealPaymentAdapter (x402 buyer — Option A)", () => {
     await adapter.purchaseCapability({
       missionId: "m1",
       buyerAddress: "0x9999999999999999999999999999999999999999",
-      name: "Premium Trend Data Feed",
+      name: "CoinGecko market data",
       endpoint: ENDPOINT,
       maxPrice: "500000",
     });
@@ -220,7 +220,7 @@ describe("RealPaymentAdapter (x402 buyer — Option A)", () => {
       adapter.purchaseCapability({
         missionId: "m1",
         buyerAddress: "0x9999999999999999999999999999999999999999",
-        name: "Premium Trend Data Feed",
+        name: "CoinGecko market data",
         endpoint: ENDPOINT,
         maxPrice: "250000",
       }),

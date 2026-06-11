@@ -5,8 +5,8 @@
  *   root (Smart Account)
  *     → Manager designs the institution
  *     → Research Agent + Writer Agent (scoped ERC-7710 delegations)
- *     → Research buys a Premium Trend Data Feed via x402, then redelegates a
- *       subset of its authority to a Trend Specialist
+ *     → Research buys live CoinGecko data through the x402 proxy, then redelegates
+ *       a subset of its authority to a Trend Specialist
  *     → dissolve (revoke newest-first), budget reclaimed
  *
  * Single source of truth for the launch form's defaults and the one-click

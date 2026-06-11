@@ -8,10 +8,12 @@ import {
   type RoutesConfig,
 } from "@x402/core/server";
 import {
-  CAPABILITIES,
-  createDataSources,
-  type CapabilityDataSource,
-  type DataSourceOptions,
+  CoinGeckoProxy,
+  DisallowedPathError,
+  PROXY_BASE,
+  PROXY_DATASETS,
+  PROXY_PRICE_USD,
+  type ProxyOptions,
 } from "./live.js";
 import { AgentProductRegistry, ProductValidationError } from "./products.js";
 
@@ -39,22 +41,25 @@ export interface CapabilityServerConfig {
    */
   facilitatorClient?: FacilitatorClient;
   /**
-   * Pre-built live data sources (one per capability id) — lets the boot script
-   * warm the cache and tests inject a fake fetch. Defaults to real sources.
+   * Pre-built CoinGecko proxy — lets tests inject a fake fetch and the boot
+   * script tune timeouts/key. Defaults to a real proxy from {@link proxyOptions}.
    */
-  dataSources?: Map<string, CapabilityDataSource>;
-  /** Options for the default data sources when `dataSources` isn't given. */
-  dataSourceOptions?: DataSourceOptions;
+  proxy?: CoinGeckoProxy;
+  /** Options for the default proxy when `proxy` isn't given. */
+  proxyOptions?: ProxyOptions;
+  /** Flat per-call price (x402 "$" string). Defaults to {@link PROXY_PRICE_USD}. */
+  proxyPrice?: string;
 }
 
 /**
- * The x402 capability seller. Each catalog entry is gated by a real x402 paywall
- * (402 challenge → client pays → facilitator verifies + settles → resource is
- * served). An unpaywalled `GET /capabilities` lets a buyer discover the catalog
- * and prices before paying.
+ * The x402 CoinGecko proxy seller. A single wildcard route `GET ${PROXY_BASE}/*`
+ * is gated by a real x402 paywall (402 challenge → client pays → facilitator
+ * verifies + settles → resource is served); the buyer chooses which CoinGecko
+ * dataset it pulls by the path it requests. An unpaywalled `GET ${PROXY_BASE}`
+ * (and `/capabilities`) lets a buyer discover the menu and price before paying.
  *
- * **Option A — delegated payment (the AuthorityOS thesis).** Capabilities are
- * priced with `assetTransferMethod: "erc7710"`, and the scheme is MetaMask's
+ * **Option A — delegated payment (the AuthorityOS thesis).** The route is priced
+ * with `assetTransferMethod: "erc7710"`, and the scheme is MetaMask's
  * {@link x402ExactEvmErc7710ServerScheme}. A buyer pays not from its own balance
  * but by *redeeming an ERC-7710 delegation* — the USDC moves from the root
  * MetaMask Smart Account, bounded on-chain by the delegated budget cap. This
@@ -64,7 +69,9 @@ export interface CapabilityServerConfig {
 export function createCapabilityApp(config: CapabilityServerConfig): Express {
   const { payTo, facilitatorUrl, syncFacilitatorOnStart = true } = config;
   const network = config.network as Network;
-  const dataSources = config.dataSources ?? createDataSources(config.dataSourceOptions);
+  const proxy = config.proxy ?? new CoinGeckoProxy(config.proxyOptions);
+  const proxyPrice = config.proxyPrice ?? PROXY_PRICE_USD;
+  const proxyRoute = `${PROXY_BASE}/*`;
 
   const facilitator =
     config.facilitatorClient ?? new HTTPFacilitatorClient({ url: facilitatorUrl });
@@ -73,39 +80,41 @@ export function createCapabilityApp(config: CapabilityServerConfig): Express {
     new x402ExactEvmErc7710ServerScheme(),
   );
 
-  // One paywalled route per capability, priced in USD (settled in USDC via an
-  // ERC-7710 delegation redemption — see the Option A note above).
-  const routes: RoutesConfig = {};
-  for (const cap of CAPABILITIES) {
-    routes[`GET ${cap.route}`] = {
+  // One paywalled wildcard route for the whole CoinGecko proxy, priced in USD
+  // (settled in USDC via an ERC-7710 delegation redemption — see Option A above).
+  const routes: RoutesConfig = {
+    [`GET ${proxyRoute}`]: {
       accepts: {
         scheme: "exact",
-        price: cap.priceUsd,
+        price: proxyPrice,
         network,
         payTo,
         extra: { assetTransferMethod: "erc7710" },
       },
-      description: cap.description,
-    };
-  }
+      description: `Metered CoinGecko market-data proxy (${proxyPrice}/call).`,
+    },
+  };
 
   const app = express();
   app.use(cors({ exposedHeaders: ["PAYMENT-REQUIRED", "PAYMENT-RESPONSE"] }));
 
-  // Public catalog — no paywall — so agents can discover what's for sale.
-  app.get("/capabilities", (_req, res) => {
-    res.json(
-      CAPABILITIES.map((c) => ({
-        id: c.id,
-        name: c.name,
-        route: c.route,
-        priceUsd: c.priceUsd,
-        description: c.description,
-        network,
-        payTo,
-      })),
-    );
-  });
+  // Public discovery — no paywall — so agents can learn the proxy + its menu.
+  const discovery = {
+    id: "coingecko",
+    name: "CoinGecko Market Data (x402 proxy)",
+    provider: "CoinGecko",
+    route: proxyRoute,
+    priceUsd: proxyPrice,
+    description:
+      "Pay-per-call proxy for CoinGecko's public market-data API. The buyer chooses " +
+      "the dataset by path; every call is one delegated, budget-capped x402 settle.",
+    network,
+    payTo,
+    datasets: PROXY_DATASETS,
+  };
+  app.get(PROXY_BASE, (_req, res) => res.json(discovery));
+  // Kept for back-compat discovery: a one-entry catalog wrapping the proxy.
+  app.get("/capabilities", (_req, res) => res.json([discovery]));
 
   app.get("/health", (_req, res) => {
     res.json({ ok: true, service: "authorityos-capabilities", network });
@@ -113,7 +122,7 @@ export function createCapabilityApp(config: CapabilityServerConfig): Express {
 
   // ─── Agent work-product marketplace (agent-to-agent x402 economy) ──────────
   // Specialists list their finished work for sale here; a peer agent (typically
-  // the Manager) buys it through the SAME x402 paywall machinery as the catalog
+  // the Manager) buys it through the SAME x402 paywall machinery as the proxy
   // above — but the `payTo` is an address the SELLING AGENT controls, so the
   // on-chain settle moves USDC between agents, along the org chart.
   const products = new AgentProductRegistry();
@@ -166,29 +175,32 @@ export function createCapabilityApp(config: CapabilityServerConfig): Express {
     res.status(201).json({ ...pub, network });
   });
 
-  // Paywall everything below. The middleware returns 402 with payment
-  // requirements when X-PAYMENT is missing/invalid, and settles on success.
+  // Paywall the proxy. The middleware returns 402 with payment requirements when
+  // X-PAYMENT is missing/invalid, and settles on success.
   app.use(paymentMiddleware(routes, resourceServer, undefined, undefined, syncFacilitatorOnStart));
 
-  // The handler runs only after the middleware settled the payment, so a
-  // bare upstream failure here would break a PAID request — the data source
-  // falls back to its last good snapshot (labeled `stale: true`); only an
-  // upstream that has NEVER answered reaches the 502 below.
-  for (const cap of CAPABILITIES) {
-    const source = dataSources.get(cap.id);
-    if (!source) throw new Error(`no data source for capability ${cap.id}`);
-    app.get(cap.route, async (_req, res) => {
-      try {
-        res.json(await source.get());
-      } catch (err) {
-        console.error(`[capabilities] live fetch failed for ${cap.id} (no cache):`, err);
-        res.status(502).json({
-          error: "upstream data source unavailable and no cached snapshot exists yet",
-          capability: cap.id,
-        });
+  // The handler runs only after the middleware settled the payment, so a bare
+  // upstream failure here would break a PAID request — the proxy falls back to
+  // that path's last good snapshot (labeled `stale: true`); a disallowed path is
+  // a 400 (the brain only emits allowlisted paths) and an upstream that has NEVER
+  // answered reaches the 502 below.
+  app.get(`${PROXY_BASE}/*`, async (req, res) => {
+    const rawPath = (req.params as Record<string, string>)[0] ?? "";
+    const qIndex = req.originalUrl.indexOf("?");
+    const query = qIndex >= 0 ? req.originalUrl.slice(qIndex + 1) : "";
+    try {
+      res.json(await proxy.fetchDataset(rawPath, query));
+    } catch (err) {
+      if (err instanceof DisallowedPathError) {
+        return res.status(400).json({ error: err.message, path: rawPath });
       }
-    });
-  }
+      console.error(`[capabilities] CoinGecko proxy failed for ${rawPath} (no cache):`, err);
+      res.status(502).json({
+        error: "CoinGecko upstream unavailable and no cached snapshot exists yet",
+        path: rawPath,
+      });
+    }
+  });
 
   return app;
 }

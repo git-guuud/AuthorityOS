@@ -190,7 +190,7 @@ export interface Capability {
   missionId: string;
   /** Agent that purchased and holds this capability. */
   ownerAgentId: string;
-  name: string; // e.g. "Premium Trend Data Feed"
+  name: string; // e.g. "CoinGecko market data"
   /** The x402-paywalled endpoint that was paid for. */
   endpoint: string;
   /**

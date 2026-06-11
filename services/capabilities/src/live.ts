@@ -1,241 +1,249 @@
 /**
- * The capability catalog this service sells behind x402 paywalls — backed by
- * LIVE public market data, fetched from the upstream at request time. Both the
- * authority mechanics (x402 402-challenge → pay → settle) and the work product
- * (the data each endpoint returns) are real: a paid request returns numbers
- * that change with the actual market.
+ * The x402-gated CoinGecko proxy this service sells. Instead of a fixed menu of
+ * canned reports, the seller is a *metered proxy* in front of CoinGecko's public
+ * REST API: a buyer pays one flat per-call price (the real x402 402-challenge →
+ * pay → facilitator-settle handshake) and then chooses WHICH CoinGecko dataset
+ * it pulls. Both halves are real — the authority mechanics (delegated x402
+ * payment) and the work product (live CoinGecko JSON that moves with the market).
  *
- * Upstreams (free, keyless):
- *  - CoinGecko `/coins/markets` → "Premium Trend Data Feed" (top assets with
- *    24h/7d momentum). Free tier is rate-limited (~10 req/min/IP), which the
- *    fresh-TTL cache absorbs during rehearsals.
- *  - DefiLlama `/v2/chains` + `/v2/historicalChainTvl` → "Market Analytics"
- *    (total DeFi TVL, 30d/1y growth, top chains).
+ * Not an open relay: only the GET endpoints in {@link ALLOWED_PATH_PATTERNS}
+ * are forwarded. The brain (orchestrator) emits paths within this set; the proxy
+ * re-validates every request independently (defense in depth) and rejects
+ * anything else with a 400 — so a paid request can only ever reach CoinGecko.
  *
- * Resilience: every upstream call carries an abort timeout, and each
- * capability keeps its last good payload — if the upstream fails mid-demo the
- * route serves that snapshot explicitly labeled `stale: true` instead of
- * breaking a paid request.
+ * Resilience: every upstream call carries an abort timeout and a per-path
+ * fresh-TTL cache (CoinGecko's free tier is ~10–30 req/min/IP). If CoinGecko
+ * fails mid-demo the proxy serves THAT path's last good snapshot, explicitly
+ * labeled `stale: true`, instead of breaking a PAID request.
  */
 
-export interface CapabilitySpec {
+const COINGECKO_BASE = "https://api.coingecko.com/api/v3";
+
+/** Flat price for one proxied CoinGecko call (x402 "$" price string). */
+export const PROXY_PRICE_USD = "$0.05";
+
+/** Public base path the proxy is mounted at (wildcard `${PROXY_BASE}/*`). */
+export const PROXY_BASE = "/coingecko";
+
+/**
+ * The exact CoinGecko GET endpoints the proxy will forward. Patterns match the
+ * path AFTER `${PROXY_BASE}/` (no leading slash, query string already stripped).
+ * `[^/]+` stands in for a single dynamic segment such as a coin id.
+ */
+export const ALLOWED_PATH_PATTERNS: readonly RegExp[] = [
+  /^simple\/price$/,
+  /^simple\/supported_vs_currencies$/,
+  /^coins\/markets$/,
+  /^coins\/list$/,
+  /^coins\/categories$/,
+  /^coins\/[^/]+$/, // coin detail, e.g. coins/bitcoin
+  /^coins\/[^/]+\/market_chart$/,
+  /^coins\/[^/]+\/ohlc$/,
+  /^search\/trending$/,
+  /^search$/,
+  /^global$/,
+  /^global\/decentralized_finance_defi$/,
+];
+
+/**
+ * Discovery metadata: the datasets a buyer can pull through the proxy, with an
+ * example resolved path each. Illustrative — the buyer may send any allowlisted
+ * path; this just documents the menu on `GET ${PROXY_BASE}` and `/capabilities`.
+ */
+export interface ProxyDataset {
   id: string;
   name: string;
-  route: `/${string}`;
-  priceUsd: string; // x402 "$" price string, e.g. "$0.50"
   description: string;
-  /** Fetch the live upstream(s) and reshape into the payload. Throws on upstream failure. */
-  fetchLive: (fetchJson: FetchJson) => Promise<Record<string, unknown>>;
+  examplePath: string;
+}
+
+export const PROXY_DATASETS: readonly ProxyDataset[] = [
+  {
+    id: "coins-markets",
+    name: "Coin markets",
+    description: "Top coins by market cap with price, volume, and 24h/7d change.",
+    examplePath:
+      "coins/markets?vs_currency=usd&order=market_cap_desc&per_page=10&price_change_percentage=24h,7d",
+  },
+  {
+    id: "simple-price",
+    name: "Simple price",
+    description: "Spot price (+24h change, market cap) for specific coin ids.",
+    examplePath: "simple/price?ids=bitcoin,ethereum&vs_currencies=usd&include_24hr_change=true",
+  },
+  {
+    id: "coin-detail",
+    name: "Coin detail",
+    description: "Full profile for one coin: description, links, and market data.",
+    examplePath: "coins/bitcoin?localization=false&tickers=false&market_data=true",
+  },
+  {
+    id: "market-chart",
+    name: "Market chart",
+    description: "Historical price/volume/market-cap series for one coin.",
+    examplePath: "coins/bitcoin/market_chart?vs_currency=usd&days=30",
+  },
+  {
+    id: "trending",
+    name: "Trending",
+    description: "The coins trending on CoinGecko search right now.",
+    examplePath: "search/trending",
+  },
+  {
+    id: "categories",
+    name: "Categories",
+    description: "Market data grouped by category (e.g. gaming, AI, RWA).",
+    examplePath: "coins/categories?order=market_cap_desc",
+  },
+  {
+    id: "global",
+    name: "Global market",
+    description: "Total market cap, 24h volume, BTC dominance, and DeFi share.",
+    examplePath: "global",
+  },
+];
+
+/** A request rejected for a path the proxy will not forward (HTTP 400). */
+export class DisallowedPathError extends Error {
+  constructor(readonly path: string) {
+    super(`CoinGecko proxy will not forward "${path}" — not in the allowlist`);
+    this.name = "DisallowedPathError";
+  }
+}
+
+/**
+ * Normalize the wildcard remainder of a proxy request into a clean CoinGecko
+ * path, or `null` if it is malformed / not allowlisted. Strips leading and
+ * trailing slashes, rejects traversal (`..`) and stray protocol/host injection,
+ * then checks the result against {@link ALLOWED_PATH_PATTERNS}.
+ */
+export function normalizeProxyPath(raw: string): string | null {
+  if (typeof raw !== "string") return null;
+  // Drop any query/hash (matched separately) and surrounding slashes.
+  const path = raw.split(/[?#]/)[0]!.replace(/^\/+|\/+$/g, "");
+  if (path.length === 0) return null;
+  // No traversal, no scheme/host injection, no backslashes.
+  if (path.includes("..") || path.includes("//") || path.includes("\\") || /:/.test(path)) {
+    return null;
+  }
+  // Only the limited charset CoinGecko paths actually use.
+  if (!/^[A-Za-z0-9._\-/]+$/.test(path)) return null;
+  return ALLOWED_PATH_PATTERNS.some((re) => re.test(path)) ? path : null;
 }
 
 /** GET a URL and parse JSON; implementations enforce the abort timeout. */
 export type FetchJson = (url: string) => Promise<unknown>;
 
-const COINGECKO_MARKETS_URL =
-  "https://api.coingecko.com/api/v3/coins/markets" +
-  "?vs_currency=usd&order=market_cap_desc&per_page=10&page=1" +
-  "&price_change_percentage=24h,7d";
-const DEFILLAMA_CHAINS_URL = "https://api.llama.fi/v2/chains";
-const DEFILLAMA_TVL_HISTORY_URL = "https://api.llama.fi/v2/historicalChainTvl";
-
-interface CoinGeckoMarket {
-  id: string;
-  symbol: string;
-  name: string;
-  current_price: number;
-  market_cap: number;
-  market_cap_rank: number;
-  total_volume: number;
-  price_change_percentage_24h_in_currency: number | null;
-  price_change_percentage_7d_in_currency: number | null;
-}
-
-interface LlamaChain {
-  name: string;
-  tvl: number;
-}
-
-interface LlamaTvlPoint {
-  date: number; // unix seconds, daily
-  tvl: number;
-}
-
-const round2 = (n: number): number => Math.round(n * 100) / 100;
-const clamp01 = (n: number): number => Math.min(1, Math.max(0, n));
-
-/**
- * Normalize a 7-day price change into a 0..1 momentum score: −25%..+25% maps
- * linearly onto 0..1, so 0.5 = flat week. A derived convenience for ranking —
- * the raw percentages it comes from are in the same signal.
- */
-const momentumScore = (change7dPct: number): number =>
-  round2(clamp01((change7dPct + 25) / 50));
-
-async function fetchTrendData(fetchJson: FetchJson): Promise<Record<string, unknown>> {
-  const markets = (await fetchJson(COINGECKO_MARKETS_URL)) as CoinGeckoMarket[];
-  if (!Array.isArray(markets) || markets.length === 0) {
-    throw new Error("CoinGecko /coins/markets returned no assets");
-  }
-  return {
-    capability: "Premium Trend Data Feed",
-    generatedAt: new Date().toISOString(),
-    source: { name: "CoinGecko /coins/markets", url: COINGECKO_MARKETS_URL, live: true },
-    market: "crypto majors (top assets by market cap)",
-    signals: markets.slice(0, 8).map((m) => ({
-      asset: `${m.name} (${m.symbol.toUpperCase()})`,
-      priceUsd: m.current_price,
-      marketCapUsd: m.market_cap,
-      volume24hUsd: m.total_volume,
-      change24hPct: round2(m.price_change_percentage_24h_in_currency ?? 0),
-      change7dPct: round2(m.price_change_percentage_7d_in_currency ?? 0),
-      momentum: momentumScore(m.price_change_percentage_7d_in_currency ?? 0),
-      // Liquidity/data-depth bucket by market-cap rank, not a model output.
-      confidence: m.market_cap_rank <= 3 ? "high" : m.market_cap_rank <= 7 ? "medium" : "low",
-    })),
-  };
-}
-
-/** Percentage change from the history point closest to `daysBack` before the latest. */
-function tvlGrowthPct(history: LlamaTvlPoint[], daysBack: number): number | null {
-  const latest = history[history.length - 1];
-  if (!latest) return null;
-  const target = latest.date - daysBack * 86_400;
-  let then: LlamaTvlPoint | undefined;
-  for (const point of history) {
-    if (!then || Math.abs(point.date - target) < Math.abs(then.date - target)) then = point;
-  }
-  // Demand the match lands within a week of the target so a short history
-  // can't masquerade as a year of growth.
-  if (!then || then.tvl <= 0 || Math.abs(then.date - target) > 7 * 86_400) return null;
-  return round2((latest.tvl / then.tvl - 1) * 100);
-}
-
-async function fetchAnalytics(fetchJson: FetchJson): Promise<Record<string, unknown>> {
-  const [chains, history] = (await Promise.all([
-    fetchJson(DEFILLAMA_CHAINS_URL),
-    fetchJson(DEFILLAMA_TVL_HISTORY_URL),
-  ])) as [LlamaChain[], LlamaTvlPoint[]];
-  if (!Array.isArray(chains) || chains.length === 0) {
-    throw new Error("DefiLlama /v2/chains returned no chains");
-  }
-  if (!Array.isArray(history) || history.length === 0) {
-    throw new Error("DefiLlama /v2/historicalChainTvl returned no history");
-  }
-  const latest = history[history.length - 1]!;
-  return {
-    capability: "Market Analytics",
-    generatedAt: new Date().toISOString(),
-    source: {
-      name: "DefiLlama",
-      urls: [DEFILLAMA_CHAINS_URL, DEFILLAMA_TVL_HISTORY_URL],
-      live: true,
-    },
-    market: "DeFi (all chains, total value locked)",
-    totalTvlUsd: Math.round(latest.tvl),
-    asOf: new Date(latest.date * 1000).toISOString(),
-    tvlGrowth30dPct: tvlGrowthPct(history, 30),
-    tvlGrowth1yPct: tvlGrowthPct(history, 365),
-    topChainsByTvl: [...chains]
-      .filter((c) => Number.isFinite(c.tvl))
-      .sort((a, b) => b.tvl - a.tvl)
-      .slice(0, 5)
-      .map((c) => ({ chain: c.name, tvlUsd: Math.round(c.tvl) })),
-  };
-}
-
-export const CAPABILITIES: CapabilitySpec[] = [
-  {
-    id: "trend-data",
-    name: "Premium Trend Data Feed",
-    route: "/capabilities/trend-data",
-    priceUsd: "$0.50",
-    description:
-      "Live market trend signals: top crypto assets with price, volume, and 24h/7d momentum (CoinGecko).",
-    fetchLive: fetchTrendData,
-  },
-  {
-    id: "analytics",
-    name: "Market Analytics",
-    route: "/capabilities/analytics",
-    priceUsd: "$0.25",
-    description:
-      "Live aggregate market analytics: total DeFi TVL, 30d/1y growth, top chains (DefiLlama).",
-    fetchLive: fetchAnalytics,
-  },
-];
-
-export interface DataSourceOptions {
+export interface ProxyOptions {
   /** Injectable fetch for tests; defaults to global fetch. */
   fetchImpl?: typeof fetch;
   /** Per-upstream-request abort timeout. Default 8s. */
   timeoutMs?: number;
   /**
-   * Serve the cached payload without refetching when younger than this —
+   * Serve a path's cached payload without refetching when younger than this —
    * absorbs CoinGecko's free-tier rate limit across rehearsal runs. Default 60s.
    */
   freshTtlMs?: number;
+  /** CoinGecko API key (optional — keyless works but is rate-limited). */
+  apiKey?: string;
+  /**
+   * Header to send the key under: `x-cg-demo-api-key` (free Demo plan) or
+   * `x-cg-pro-api-key` (paid). Default `x-cg-demo-api-key`.
+   */
+  apiKeyHeader?: string;
+}
+
+/** The envelope a proxied call returns — CoinGecko's body under `data`, wrapped with live provenance. */
+export interface ProxyResult {
+  provider: "CoinGecko";
+  endpoint: string;
+  query: string;
+  url: string;
+  fetchedAt: string;
+  live: boolean;
+  data: unknown;
+  stale?: true;
+  staleNote?: string;
+  staleAsOf?: string;
 }
 
 /**
- * One capability's live data with caching: fresh-TTL reuse, refetch after,
- * and the last good payload as a clearly labeled `stale: true` fallback when
- * the upstream fails. Throws only when there is no cache to fall back on
- * (i.e. the upstream has never answered).
+ * The CoinGecko proxy with per-path caching: fresh-TTL reuse, refetch after,
+ * and each path's last good payload as a clearly labeled `stale: true` fallback
+ * when the upstream fails. Throws only when a path has no cache to fall back on
+ * (its upstream has never answered) or the path is not allowlisted.
  */
-export class CapabilityDataSource {
+export class CoinGeckoProxy {
   private readonly fetchImpl: typeof fetch;
   private readonly timeoutMs: number;
   private readonly freshTtlMs: number;
-  private lastGood?: { payload: Record<string, unknown>; fetchedAt: number };
+  private readonly apiKey?: string;
+  private readonly apiKeyHeader: string;
+  private readonly cache = new Map<string, { result: ProxyResult; fetchedAt: number }>();
 
-  constructor(
-    readonly spec: CapabilitySpec,
-    options: DataSourceOptions = {},
-  ) {
+  constructor(options: ProxyOptions = {}) {
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.timeoutMs = options.timeoutMs ?? 8_000;
     this.freshTtlMs = options.freshTtlMs ?? 60_000;
+    this.apiKey = options.apiKey?.trim() || undefined;
+    this.apiKeyHeader = options.apiKeyHeader?.trim() || "x-cg-demo-api-key";
   }
 
   private readonly fetchJson: FetchJson = async (url) => {
+    const headers: Record<string, string> = { accept: "application/json" };
+    if (this.apiKey) headers[this.apiKeyHeader] = this.apiKey;
     const res = await this.fetchImpl(url, {
       signal: AbortSignal.timeout(this.timeoutMs),
-      headers: { accept: "application/json" },
+      headers,
     });
     if (!res.ok) throw new Error(`${url} → HTTP ${res.status}`);
     return res.json();
   };
 
-  async get(): Promise<Record<string, unknown>> {
-    if (this.lastGood && Date.now() - this.lastGood.fetchedAt < this.freshTtlMs) {
-      return this.lastGood.payload;
+  /**
+   * Forward one allowlisted CoinGecko GET. `path` is the normalized path (no
+   * leading slash); `query` is the raw query string (without `?`). Throws
+   * {@link DisallowedPathError} for a path outside the allowlist.
+   */
+  async fetchDataset(path: string, query = ""): Promise<ProxyResult> {
+    const normalized = normalizeProxyPath(path);
+    if (!normalized) throw new DisallowedPathError(path);
+
+    const cacheKey = query ? `${normalized}?${query}` : normalized;
+    const cached = this.cache.get(cacheKey);
+    if (cached && Date.now() - cached.fetchedAt < this.freshTtlMs) {
+      return cached.result;
     }
+
+    const url = `${COINGECKO_BASE}/${normalized}${query ? `?${query}` : ""}`;
     try {
-      const payload = await this.spec.fetchLive(this.fetchJson);
-      this.lastGood = { payload, fetchedAt: Date.now() };
-      return payload;
+      const data = await this.fetchJson(url);
+      const result: ProxyResult = {
+        provider: "CoinGecko",
+        endpoint: normalized,
+        query,
+        url,
+        fetchedAt: new Date().toISOString(),
+        live: true,
+        data,
+      };
+      this.cache.set(cacheKey, { result, fetchedAt: Date.now() });
+      return result;
     } catch (err) {
-      if (this.lastGood) {
+      if (cached) {
         console.warn(
-          `[capabilities] upstream failed for ${this.spec.id}, serving stale cache:`,
+          `[capabilities] CoinGecko upstream failed for ${cacheKey}, serving stale cache:`,
           err instanceof Error ? err.message : err,
         );
         return {
-          ...this.lastGood.payload,
+          ...cached.result,
+          live: false,
           stale: true,
-          staleNote:
-            "Upstream data source unavailable — serving the last good live snapshot.",
-          staleAsOf: new Date(this.lastGood.fetchedAt).toISOString(),
+          staleNote: "CoinGecko upstream unavailable — serving the last good live snapshot.",
+          staleAsOf: new Date(cached.fetchedAt).toISOString(),
         };
       }
       throw err;
     }
   }
-}
-
-/** Build one {@link CapabilityDataSource} per catalog entry, keyed by capability id. */
-export function createDataSources(
-  options: DataSourceOptions = {},
-): Map<string, CapabilityDataSource> {
-  return new Map(CAPABILITIES.map((spec) => [spec.id, new CapabilityDataSource(spec, options)]));
 }

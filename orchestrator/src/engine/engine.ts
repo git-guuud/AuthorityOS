@@ -108,7 +108,7 @@ const ROGUE_TICK_MS = 500;
 /** What the rogue tries to buy beyond its cap (a real seller URL, never fetched). */
 const ROGUE_OVERSPEND_NAME = "Institutional Data Archive (bulk)";
 /** The in-budget purchase the FIRED rogue attempts — blocked by revocation. */
-const ROGUE_RETRY_NAME = "Premium Trend Data Feed";
+const ROGUE_RETRY_NAME = "CoinGecko market data";
 
 /**
  * Flat marketplace price each specialist's work product lists at ($0.10 USDC).

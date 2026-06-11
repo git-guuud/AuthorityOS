@@ -54,7 +54,7 @@ function applyShare(amount: TokenAmount, share: number): TokenAmount {
   return ((BigInt(amount) * bps) / 10_000n).toString();
 }
 
-// ─── Real seller endpoint resolution ──────────────────────────────────────────
+// ─── Real seller endpoint resolution (CoinGecko x402 proxy) ───────────────────
 
 /**
  * The running x402 seller's base URL. The capability `endpoint` we emit must be a
@@ -70,25 +70,153 @@ export function defaultCapabilitiesBaseUrl(): string {
   return `http://localhost:${port}`;
 }
 
+/** Public base path of the seller's CoinGecko proxy (mirrors services/capabilities `PROXY_BASE`). */
+const COINGECKO_PROXY_BASE = "/coingecko";
+
 /**
- * Map a model-named capability onto one of the seller's real paywalled routes.
- *
- * The brain names capabilities freely ("Premium NFT Market Data Feed"); the
- * seller sells a small fixed menu (see services/capabilities/src/live.ts). We
- * resolve onto that menu so the buyer always lands on a real 402: analytics-
- * flavoured asks → the analytics feed, everything else → the premium trend-data
- * feed (the demo's primary path). This is the brain's client-side view of the
- * catalog — the only seller coupling, kept deliberately tiny.
+ * The CoinGecko datasets the brain may buy through the seller's proxy. The seller
+ * is a metered x402 proxy in front of CoinGecko's API (services/capabilities), so
+ * the buyer doesn't pick from a fixed menu of reports — it picks the dataset that
+ * closes its gap, and we compose the real, allowlisted proxy path. These ids are
+ * the enum the model chooses from; {@link buildCoingeckoPath} resolves each onto a
+ * path the seller forwards. This is the brain's view of the proxy — the only
+ * seller coupling, kept deliberately tiny.
  */
-function sellerRoute(name: string): string {
-  return /analyt|market[\s-]*size|growth|\btam\b|valuation/i.test(name)
-    ? "/capabilities/analytics"
-    : "/capabilities/trend-data";
+export const COINGECKO_DATASETS = [
+  "coins-markets",
+  "simple-price",
+  "coin-detail",
+  "market-chart",
+  "trending",
+  "categories",
+  "global",
+] as const;
+export type CoinGeckoDatasetId = (typeof COINGECKO_DATASETS)[number];
+
+/** One line of guidance per dataset, surfaced to the model inside the action schema. */
+const DATASET_GUIDE: Record<CoinGeckoDatasetId, string> = {
+  "coins-markets":
+    "top coins by market cap with price/volume/24h+7d change — optional query.category, query.vsCurrency, query.perPage",
+  "simple-price":
+    "spot price + 24h change for specific coins — REQUIRES query.coinIds (comma-separated, e.g. 'bitcoin,ethereum')",
+  "coin-detail": "full profile + market data for ONE coin — REQUIRES query.coinId (e.g. 'bitcoin')",
+  "market-chart":
+    "historical price/volume series for ONE coin — REQUIRES query.coinId, optional query.days (1–365 or 'max')",
+  trending: "the coins trending on CoinGecko right now — no query",
+  categories: "market data grouped by category (gaming, AI, RWA, …) — no query",
+  global: "global crypto market: total market cap, volume, BTC dominance, DeFi share — no query",
+};
+
+/** Typed (optional) parameters the model may attach to a dataset buy. */
+export interface DatasetQuery {
+  coinId?: string;
+  coinIds?: string;
+  vsCurrency?: string;
+  perPage?: number;
+  days?: string | number;
+  category?: string;
 }
 
-/** Real x402 seller endpoint for a bought capability (what the buyer will GET). */
-export function capabilityEndpoint(baseUrl: string, name: string): string {
-  return `${baseUrl.replace(/\/+$/, "")}${sellerRoute(name)}`;
+const lower = (s: unknown): string => (typeof s === "string" ? s.toLowerCase().trim() : "");
+
+/** A single CoinGecko coin-id slug (lowercase letters, digits, hyphens) or undefined. */
+function sanitizeId(s: unknown): string | undefined {
+  const v = lower(s).replace(/[^a-z0-9-]/g, "");
+  return v.length ? v : undefined;
+}
+/** Comma-separated coin ids (for simple-price) or undefined. */
+function sanitizeIds(s: unknown): string | undefined {
+  const v = lower(s)
+    .replace(/[^a-z0-9,-]/g, "")
+    .replace(/,+/g, ",")
+    .replace(/^,|,$/g, "");
+  return v.length ? v : undefined;
+}
+function sanitizeVs(s: unknown): string {
+  const v = lower(s).replace(/[^a-z]/g, "");
+  return v.length ? v.slice(0, 10) : "usd";
+}
+function sanitizePerPage(n: unknown): number {
+  const v = typeof n === "number" && Number.isFinite(n) ? Math.floor(n) : 10;
+  return Math.min(50, Math.max(1, v));
+}
+function sanitizeDays(s: unknown): string {
+  if (typeof s === "number" && Number.isFinite(s)) {
+    return String(Math.min(365, Math.max(1, Math.floor(s))));
+  }
+  const v = lower(s);
+  if (v === "max") return "max";
+  const n = Number.parseInt(v, 10);
+  return Number.isFinite(n) && n > 0 ? String(Math.min(365, n)) : "30";
+}
+function sanitizeCategory(s: unknown): string | undefined {
+  const v = lower(s)
+    .replace(/[^a-z0-9-]/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^-|-$/g, "");
+  return v.length ? v : undefined;
+}
+
+/**
+ * Resolve a (dataset, query) onto the relative CoinGecko path the seller's proxy
+ * forwards. Every branch yields an allowlisted path; an unknown dataset or a
+ * dataset missing its required param falls back to `coins/markets`, so the buyer
+ * always lands on a real 402 and never a post-payment 404.
+ */
+export function buildCoingeckoPath(dataset: string, query: DatasetQuery = {}): string {
+  const vs = sanitizeVs(query.vsCurrency);
+  switch (dataset) {
+    case "simple-price": {
+      const ids = sanitizeIds(query.coinIds ?? query.coinId);
+      if (ids) {
+        return `simple/price?ids=${ids}&vs_currencies=${vs}&include_24hr_change=true&include_market_cap=true`;
+      }
+      break; // missing ids → default markets below
+    }
+    case "coin-detail": {
+      const id = sanitizeId(query.coinId);
+      if (id) {
+        return `coins/${id}?localization=false&tickers=false&market_data=true&community_data=false&developer_data=false`;
+      }
+      break;
+    }
+    case "market-chart": {
+      const id = sanitizeId(query.coinId);
+      if (id) return `coins/${id}/market_chart?vs_currency=${vs}&days=${sanitizeDays(query.days)}`;
+      break;
+    }
+    case "trending":
+      return "search/trending";
+    case "categories":
+      return "coins/categories?order=market_cap_desc";
+    case "global":
+      return "global";
+    // "coins-markets" and any unknown id fall through to the default below.
+  }
+  const category = sanitizeCategory(query.category);
+  return (
+    `coins/markets?vs_currency=${vs}&order=market_cap_desc&per_page=${sanitizePerPage(query.perPage)}` +
+    `&page=1&price_change_percentage=24h,7d${category ? `&category=${category}` : ""}`
+  );
+}
+
+/** Real x402 seller endpoint for a CoinGecko dataset buy (what the buyer will GET). */
+export function coingeckoEndpoint(
+  baseUrl: string,
+  dataset: string,
+  query?: DatasetQuery,
+): string {
+  return `${baseUrl.replace(/\/+$/, "")}${COINGECKO_PROXY_BASE}/${buildCoingeckoPath(dataset, query)}`;
+}
+
+/**
+ * Back-compat helper for callers that only have a free-text capability name (the
+ * single-hop proof / rogue beat in index.ts, which just need *a* real seller URL
+ * to point at). The brain proper goes through {@link coingeckoEndpoint} with a
+ * model-chosen dataset.
+ */
+export function capabilityEndpoint(baseUrl: string, _name?: string): string {
+  return coingeckoEndpoint(baseUrl, "coins-markets");
 }
 
 // ─── JSON schemas handed to the model (structured outputs) ────────────────────
@@ -145,14 +273,41 @@ export const AGENT_ACTIONS_SCHEMA = {
               name: {
                 type: "string",
                 description:
-                  'The concrete external data feed / API / paid service to purchase, named as a product — e.g. "Premium NFT Market Data Feed". NOT the payment method; never "x402".',
+                  'A short product name for this purchase, e.g. "CoinGecko — top gaming tokens". NOT the payment method; never "x402".',
+              },
+              dataset: {
+                type: "string",
+                enum: [...COINGECKO_DATASETS],
+                description:
+                  "Which CoinGecko dataset to pull through the x402 proxy — pick the one that closes your gap: " +
+                  COINGECKO_DATASETS.map((d) => `${d} = ${DATASET_GUIDE[d]}`).join("; "),
+              },
+              query: {
+                type: "object",
+                additionalProperties: false,
+                description:
+                  "Optional parameters for the dataset (see the dataset descriptions for which apply).",
+                properties: {
+                  coinId: { type: "string", description: "A single CoinGecko coin id, e.g. 'bitcoin'." },
+                  coinIds: {
+                    type: "string",
+                    description: "Comma-separated coin ids for simple-price, e.g. 'bitcoin,ethereum'.",
+                  },
+                  vsCurrency: { type: "string", description: "Quote currency, default 'usd'." },
+                  perPage: { type: "number", description: "How many coins for coins-markets (1–50)." },
+                  days: { type: "string", description: "Look-back window for market-chart (1–365 or 'max')." },
+                  category: {
+                    type: "string",
+                    description: "Category filter for coins-markets, e.g. 'gaming'.",
+                  },
+                },
               },
               priceShare: {
                 type: "number",
                 description: "Fraction (0–1) of this agent's budget to spend on it.",
               },
             },
-            required: ["type", "name", "priceShare"],
+            required: ["type", "name", "dataset", "priceShare"],
           },
           {
             type: "object",
@@ -307,10 +462,18 @@ export function mapAgentActions(
         if (typeof action.name !== "string") {
           throw new ReasoningError("buy-capability: missing `name`");
         }
+        // The model picks the CoinGecko dataset (+ optional params); we compose
+        // the real, allowlisted proxy URL the x402 buyer will GET. An omitted or
+        // unknown dataset falls back to top markets (see buildCoingeckoPath).
+        const dataset = typeof action.dataset === "string" ? action.dataset : "coins-markets";
+        const query =
+          action.query && typeof action.query === "object"
+            ? (action.query as DatasetQuery)
+            : {};
         out.push({
           type: "buy-capability",
           name: action.name,
-          endpoint: capabilityEndpoint(capabilitiesBaseUrl, action.name),
+          endpoint: coingeckoEndpoint(capabilitiesBaseUrl, dataset, query),
           price: applyShare(budget.allocated, clampShare(action.priceShare)),
         });
         break;
@@ -434,9 +597,10 @@ const REPORT_SYSTEM =
 
 const ACTIONS_SYSTEM =
   "You are a specialist agent in AuthorityOS deciding your next moves for your subtask. Your options: " +
-  "(1) buy-capability — purchase a concrete external data feed, API, or paid service that closes a gap " +
-  "in your subtask. x402 is merely HOW you pay for it on-chain; the capability `name` must be the actual " +
-  'product (e.g. "Premium NFT Market Data Feed"), never the payment rail and never "x402". ' +
+  "(1) buy-capability — pull live market data through the institution's x402-gated CoinGecko proxy to " +
+  "close a gap in your subtask. Choose the `dataset` that fits your need (and any `query` params it " +
+  "takes); x402 is merely HOW you pay for the call on-chain. The `name` is a short product label, never " +
+  'the payment rail and never "x402". ' +
   "(2) spawn-subagent — redelegate part of your budget when the subtask deserves its own specialist. " +
   "(3) report-done. Prefer 0–2 actions, then report done. Spend/redelegate conservatively as fractions " +
   "of your own budget. Reply only via the provided schema.";

@@ -595,7 +595,7 @@ describe("OrchestrationEngine (mock ports)", () => {
     expect(data.purchasedSources).toHaveLength(1);
     expect(data.purchasedSources[0]!.capabilityId).toBe(research.capabilityIds[0]);
     expect(data.purchasedSources[0]!.data).toMatchObject({
-      capability: "Premium Trend Data Feed",
+      capability: "CoinGecko — top gaming tokens",
     });
   });
 
@@ -642,7 +642,7 @@ describe("OrchestrationEngine (mock ports)", () => {
     store.create(mission);
 
     await engine.runMission(mission, {
-      rogueBeat: { endpoint: "http://localhost:4402/capabilities/trend-data" },
+      rogueBeat: { endpoint: "http://localhost:4402/coingecko/coins/markets" },
     });
 
     const snap = store.snapshot(mission.id)!;
@@ -693,7 +693,7 @@ describe("OrchestrationEngine (mock ports)", () => {
     });
 
     await engine.runMission(mission, {
-      rogueBeat: { endpoint: "http://localhost:4402/capabilities/trend-data" },
+      rogueBeat: { endpoint: "http://localhost:4402/coingecko/coins/markets" },
     });
 
     expect(fired).toBeDefined();
@@ -769,8 +769,8 @@ describe("OrchestrationEngine (mock ports)", () => {
     await engine.runMission(mission, {
       managerIdentity: { address: PRE_MINTED },
       singleHopProof: {
-        name: "Premium Trend Data Feed",
-        endpoint: "http://localhost:4402/capabilities/trend-data",
+        name: "CoinGecko market data",
+        endpoint: "http://localhost:4402/coingecko/coins/markets",
         price: "500000",
       },
     });
@@ -796,7 +796,7 @@ describe("OrchestrationEngine (mock ports)", () => {
     expect(snap.capabilities).toHaveLength(1);
     expect(snap.capabilities[0]!.status).toBe("acquired");
     expect(snap.capabilities[0]!.ownerAgentId).toBe(manager.id);
-    expect(snap.capabilities[0]!.name).toBe("Premium Trend Data Feed");
+    expect(snap.capabilities[0]!.name).toBe("CoinGecko market data");
     expect(snap.agents.find((a) => a.id === manager.id)!.budget.spent).toBe("500000");
 
     // The reasoning brain is bypassed — no plan was requested for the proof,

@@ -6,8 +6,8 @@
  * whatever budget the mission was granted. NO Venice call happens here.
  *
  * The *reasoning* is canned, but the capability `endpoint` it emits is REAL: it
- * resolves to the running x402 seller via {@link capabilityEndpoint}, so even the
- * deterministic demo path drives a genuine 402 → pay → settle round-trip.
+ * resolves to the running x402 CoinGecko proxy via {@link coingeckoEndpoint}, so
+ * even the deterministic demo path drives a genuine 402 → pay → settle round-trip.
  */
 
 import type {
@@ -20,7 +20,7 @@ import type {
   SynthesizedReport,
 } from "../../ports/index.js";
 import {
-  capabilityEndpoint,
+  coingeckoEndpoint,
   defaultCapabilitiesBaseUrl,
 } from "../reasoning/core.js";
 
@@ -64,8 +64,11 @@ export class MockReasoningAdapter implements ReasoningPort {
       return [
         {
           type: "buy-capability",
-          name: "Premium Trend Data Feed",
-          endpoint: capabilityEndpoint(this.capabilitiesBaseUrl, "Premium Trend Data Feed"),
+          name: "CoinGecko — top gaming tokens",
+          // The buyer pulls the live "gaming" category through the x402 CoinGecko proxy.
+          endpoint: coingeckoEndpoint(this.capabilitiesBaseUrl, "coins-markets", {
+            category: "gaming",
+          }),
           price: pct(budget.allocated, 15n),
         },
         {

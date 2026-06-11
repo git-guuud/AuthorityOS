@@ -82,8 +82,8 @@ function capability(p: Partial<Capability> & Pick<Capability, "id">): Capability
   return {
     missionId: MISSION_ID,
     ownerAgentId: "a1",
-    name: "Premium Trend Data Feed",
-    endpoint: "https://x402.mock/trends",
+    name: "CoinGecko market data",
+    endpoint: "https://x402.mock/coingecko/coins/markets",
     sellerAgentId: null,
     price: "4500000",
     status: "purchasing",

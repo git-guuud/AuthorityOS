@@ -54,8 +54,8 @@ function capability(
 ): Capability {
   return {
     missionId: "m1",
-    name: "Premium Trend Data Feed",
-    endpoint: "http://seller.test/capabilities/trend-data",
+    name: "CoinGecko market data",
+    endpoint: "http://seller.test/coingecko/coins/markets",
     sellerAgentId: null,
     price: "500000",
     status: "acquired",
@@ -214,7 +214,7 @@ describe("resolveSources", () => {
     expect(sources).toHaveLength(1); // unknown ids dropped
     expect(sources[0]).toMatchObject({
       id: "c1",
-      name: "Premium Trend Data Feed",
+      name: "CoinGecko market data",
       buyerRole: "Research Agent",
     });
     expect(sources[0]!.tx?.explorerUrl).toContain("basescan");
@@ -246,12 +246,12 @@ describe("artifactMarkdown", () => {
     expect(md).toContain("## Trends");
     // The section's citation links to the x402 settle that bought the data.
     expect(md).toContain(
-      "Sources: Premium Trend Data Feed ([settle tx](https://sepolia.basescan.org/tx/0xabc))",
+      "Sources: CoinGecko market data ([settle tx](https://sepolia.basescan.org/tx/0xabc))",
     );
     // The ledger itemizes authority granted and spent, with totals.
     expect(md).toContain("## Cost & authority ledger");
     expect(md).toContain("**Delegation** Smart Account → Manager Agent · cap 20.00 USDC");
-    expect(md).toContain("**x402 purchase** Premium Trend Data Feed · Research Agent · 0.50 USDC · acquired — [tx](https://sepolia.basescan.org/tx/0xabc)");
+    expect(md).toContain("**x402 purchase** CoinGecko market data · Research Agent · 0.50 USDC · acquired — [tx](https://sepolia.basescan.org/tx/0xabc)");
     expect(md).toContain("**x402 purchase** Overpriced Oracle · Research Agent · 99.00 USDC · failed");
     expect(md).toContain("Total settled: 0.50 USDC");
   });

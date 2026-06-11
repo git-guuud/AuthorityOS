@@ -93,11 +93,11 @@ describe("mapAgentActions", () => {
   const agentBudget = budget("20000000"); // 20 USDC
   const SELLER = "http://seller.test"; // injected so endpoints are deterministic
 
-  it("computes price/sub-budget from shares and points the endpoint at the real seller", () => {
+  it("computes price/sub-budget from shares and points the endpoint at the real CoinGecko proxy", () => {
     const actions = mapAgentActions(
       {
         actions: [
-          { type: "buy-capability", name: "Premium Trend Data Feed", priceShare: 0.15 },
+          { type: "buy-capability", name: "Top markets", dataset: "coins-markets", priceShare: 0.15 },
           {
             type: "spawn-subagent",
             role: "Trend Specialist",
@@ -114,9 +114,10 @@ describe("mapAgentActions", () => {
     expect(actions).toEqual([
       {
         type: "buy-capability",
-        name: "Premium Trend Data Feed",
-        // A real, paywalled seller route — what the x402 buyer will GET.
-        endpoint: "http://seller.test/capabilities/trend-data",
+        name: "Top markets",
+        // A real, allowlisted proxy route — what the x402 buyer will GET.
+        endpoint:
+          "http://seller.test/coingecko/coins/markets?vs_currency=usd&order=market_cap_desc&per_page=10&page=1&price_change_percentage=24h,7d",
         price: "3000000", // 15% of 20 USDC
       },
       {
@@ -129,21 +130,46 @@ describe("mapAgentActions", () => {
     ]);
   });
 
-  it("routes analytics-flavoured capabilities to the seller's analytics feed", () => {
+  it("composes the dataset + query the model chose (the buyer picks the data)", () => {
     const actions = mapAgentActions(
-      { actions: [{ type: "buy-capability", name: "Market Analytics & Growth", priceShare: 0.1 }] },
+      {
+        actions: [
+          {
+            type: "buy-capability",
+            name: "Prices",
+            dataset: "simple-price",
+            query: { coinIds: "Bitcoin, Ethereum!" }, // sanitized to a safe id list
+            priceShare: 0.1,
+          },
+        ],
+      },
       agentBudget,
       SELLER,
     );
     expect(actions[0]).toMatchObject({
       type: "buy-capability",
-      endpoint: "http://seller.test/capabilities/analytics",
+      endpoint:
+        "http://seller.test/coingecko/simple/price?ids=bitcoin,ethereum&vs_currencies=usd&include_24hr_change=true&include_market_cap=true",
+    });
+  });
+
+  it("falls back to top markets when a dataset is missing its required param", () => {
+    const actions = mapAgentActions(
+      // coin-detail needs a coinId; without one the buyer still lands on a real route.
+      { actions: [{ type: "buy-capability", name: "X", dataset: "coin-detail", priceShare: 0.1 }] },
+      agentBudget,
+      SELLER,
+    );
+    expect(actions[0]).toMatchObject({
+      type: "buy-capability",
+      endpoint:
+        "http://seller.test/coingecko/coins/markets?vs_currency=usd&order=market_cap_desc&per_page=10&page=1&price_change_percentage=24h,7d",
     });
   });
 
   it("appends a report-done when the model omits one", () => {
     const actions = mapAgentActions(
-      { actions: [{ type: "buy-capability", name: "X", priceShare: 0.1 }] },
+      { actions: [{ type: "buy-capability", name: "X", dataset: "global", priceShare: 0.1 }] },
       agentBudget,
       SELLER,
     );
@@ -263,7 +289,7 @@ describe("StructuredReasoningAdapter (fake LLM — no network)", () => {
     const { llm } = fakeLLM({
       agent_actions: {
         actions: [
-          { type: "buy-capability", name: "Oracle", priceShare: 0.25 },
+          { type: "buy-capability", name: "Trending", dataset: "trending", priceShare: 0.25 },
           { type: "report-done", summary: "ok" },
         ],
       },
@@ -281,9 +307,9 @@ describe("StructuredReasoningAdapter (fake LLM — no network)", () => {
     expect(actions).toEqual([
       {
         type: "buy-capability",
-        name: "Oracle",
-        // Resolved to the seller's real (non-analytics) paywalled route.
-        endpoint: "http://seller.test/capabilities/trend-data",
+        name: "Trending",
+        // Resolved to the chosen dataset's real, allowlisted proxy route.
+        endpoint: "http://seller.test/coingecko/search/trending",
         price: "5000000", // 25% of 20 USDC
       },
       { type: "report-done", summary: "ok" },
@@ -319,7 +345,7 @@ describe("StructuredReasoningAdapter (fake LLM — no network)", () => {
       sources: [
         {
           capabilityId: "cap_7",
-          name: "Premium Trend Data Feed",
+          name: "CoinGecko market data",
           buyerRole: "Research Agent",
           data: { assets: [{ symbol: "BTC", priceUsd: 62572 }] },
         },

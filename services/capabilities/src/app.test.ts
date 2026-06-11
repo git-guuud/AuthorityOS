@@ -2,7 +2,16 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { AddressInfo } from "node:net";
 import type { Server } from "node:http";
 import { createCapabilityApp } from "./app.js";
-import { CAPABILITIES, createDataSources } from "./live.js";
+import { CoinGeckoProxy, PROXY_DATASETS } from "./live.js";
+
+/** A CoinGecko proxy whose fetch never hits the network (every test stops at the 402). */
+function offlineProxy(): CoinGeckoProxy {
+  return new CoinGeckoProxy({
+    fetchImpl: (async () => {
+      throw new Error("no network in tests");
+    }) as typeof fetch,
+  });
+}
 
 const PAYTO = "0x1111111111111111111111111111111111111111";
 const NETWORK = "eip155:84532";
@@ -57,11 +66,7 @@ beforeAll(async () => {
     // Live-upstream fetches never run in these tests (every request stops at
     // the 402 challenge), but inject a failing fetch so an accidental paid
     // path can't silently hit the real internet from the suite.
-    dataSources: createDataSources({
-      fetchImpl: (async () => {
-        throw new Error("no network in tests");
-      }) as typeof fetch,
-    }),
+    proxy: offlineProxy(),
   });
   await new Promise<void>((resolve) => {
     server = app.listen(0, resolve);
@@ -91,21 +96,28 @@ function decodeChallenge(res: Response): {
   return JSON.parse(Buffer.from(header, "base64").toString("utf8"));
 }
 
-describe("capability catalog (unpaywalled discovery)", () => {
-  it("GET /capabilities lists every capability with price + network", async () => {
+describe("proxy discovery (unpaywalled)", () => {
+  it("GET /capabilities wraps the proxy as a one-entry catalog with price + network", async () => {
     const res = await fetch(`${base}/capabilities`);
     expect(res.status).toBe(200);
     const catalog = (await res.json()) as Array<Record<string, unknown>>;
-    expect(catalog).toHaveLength(CAPABILITIES.length);
-    expect(catalog.map((c) => c.name)).toEqual([
-      "Premium Trend Data Feed",
-      "Market Analytics",
-    ]);
-    for (const entry of catalog) {
-      expect(entry.network).toBe(NETWORK);
-      expect(entry.payTo).toBe(PAYTO);
-      expect(String(entry.priceUsd)).toMatch(/^\$/);
-    }
+    expect(catalog).toHaveLength(1);
+    expect(catalog[0]).toMatchObject({
+      id: "coingecko",
+      provider: "CoinGecko",
+      network: NETWORK,
+      payTo: PAYTO,
+      priceUsd: "$0.05",
+    });
+    expect(String(catalog[0]!.route)).toBe("/coingecko/*");
+  });
+
+  it("GET /coingecko returns the dataset menu", async () => {
+    const res = await fetch(`${base}/coingecko`);
+    expect(res.status).toBe(200);
+    const menu = (await res.json()) as { datasets: unknown[]; priceUsd: string };
+    expect(menu.datasets).toHaveLength(PROXY_DATASETS.length);
+    expect(menu.priceUsd).toBe("$0.05");
   });
 
   it("GET /health reports the service + network", async () => {
@@ -116,8 +128,8 @@ describe("capability catalog (unpaywalled discovery)", () => {
 });
 
 describe("x402 paywall — 402 challenge (no payment header)", () => {
-  it("trend-data → 402 with exact-scheme USDC requirements priced $0.50 (500000)", async () => {
-    const res = await fetch(`${base}/capabilities/trend-data`);
+  it("any /coingecko/* path → 402 with exact-scheme USDC requirements priced $0.05 (50000)", async () => {
+    const res = await fetch(`${base}/coingecko/coins/markets?vs_currency=usd`);
     expect(res.status).toBe(402);
     const { x402Version, accepts } = decodeChallenge(res);
     expect(x402Version).toBe(2);
@@ -125,14 +137,14 @@ describe("x402 paywall — 402 challenge (no payment header)", () => {
     expect(accepts[0]).toMatchObject({
       scheme: "exact",
       network: NETWORK,
-      amount: "500000", // $0.50 in USDC 6dp
+      amount: "50000", // $0.05 in USDC 6dp
       asset: USDC, // resolved to our configured Base Sepolia USDC
       payTo: PAYTO,
     });
   });
 
   it("advertises Option A delegated payment (erc7710 + facilitator addresses)", async () => {
-    const res = await fetch(`${base}/capabilities/trend-data`);
+    const res = await fetch(`${base}/coingecko/global`);
     const { accepts } = decodeChallenge(res);
     // The buyer must pay by redeeming an ERC-7710 delegation, not from its own
     // balance — this is what makes every spend a real delegated, budget-capped one.
@@ -140,24 +152,24 @@ describe("x402 paywall — 402 challenge (no payment header)", () => {
     expect(accepts[0]?.extra?.facilitatorAddresses).toContain(FACILITATOR_ADDR);
   });
 
-  it("analytics → 402 priced $0.25 (250000) to the same token + payTo", async () => {
-    const res = await fetch(`${base}/capabilities/analytics`);
+  it("paywalls a different dataset path at the same flat price + payTo", async () => {
+    const res = await fetch(`${base}/coingecko/search/trending`);
     expect(res.status).toBe(402);
     const { accepts } = decodeChallenge(res);
-    expect(accepts[0]).toMatchObject({ amount: "250000", asset: USDC, payTo: PAYTO });
+    expect(accepts[0]).toMatchObject({ amount: "50000", asset: USDC, payTo: PAYTO });
   });
 
   it("does not leak the resource body before payment", async () => {
-    const res = await fetch(`${base}/capabilities/trend-data`);
+    const res = await fetch(`${base}/coingecko/coins/markets`);
     const body = (await res.json()) as Record<string, unknown>;
-    expect(body.signals).toBeUndefined();
-    expect(body.capability).toBeUndefined();
+    expect(body.data).toBeUndefined();
+    expect(body.provider).toBeUndefined();
   });
 });
 
 describe("unknown routes", () => {
-  it("a non-capability path is a plain 404 (not paywalled)", async () => {
-    const res = await fetch(`${base}/capabilities/does-not-exist`);
+  it("a path outside the proxy is a plain 404 (not paywalled)", async () => {
+    const res = await fetch(`${base}/not-the-proxy`);
     expect(res.status).toBe(404);
     expect(res.headers.get("payment-required")).toBeNull();
   });
@@ -215,11 +227,7 @@ describe("agent work-product marketplace", () => {
       facilitatorUrl: "https://x402.org/facilitator",
       network: NETWORK,
       facilitatorClient: settlingFacilitator,
-      dataSources: createDataSources({
-        fetchImpl: (async () => {
-          throw new Error("no network in tests");
-        }) as typeof fetch,
-      }),
+      proxy: offlineProxy(),
     });
     await new Promise<void>((resolve) => {
       marketServer = app.listen(0, resolve);

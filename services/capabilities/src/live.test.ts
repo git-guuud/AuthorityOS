@@ -1,11 +1,14 @@
 import { describe, expect, it, vi } from "vitest";
-import { CAPABILITIES, CapabilityDataSource, createDataSources } from "./live.js";
+import {
+  ALLOWED_PATH_PATTERNS,
+  CoinGeckoProxy,
+  DisallowedPathError,
+  normalizeProxyPath,
+  PROXY_DATASETS,
+} from "./live.js";
 
-const trendSpec = CAPABILITIES.find((c) => c.id === "trend-data")!;
-const analyticsSpec = CAPABILITIES.find((c) => c.id === "analytics")!;
-
-/** A CoinGecko /coins/markets entry with only the fields we consume. */
-function geckoMarket(rank: number, change7d: number) {
+/** A CoinGecko /coins/markets entry with only the fields a buyer might read. */
+function geckoMarket(rank: number) {
   return {
     id: `coin-${rank}`,
     symbol: `c${rank}`,
@@ -13,38 +16,11 @@ function geckoMarket(rank: number, change7d: number) {
     current_price: 1000 / rank,
     market_cap: 1_000_000_000 / rank,
     market_cap_rank: rank,
-    total_volume: 50_000_000 / rank,
-    price_change_percentage_24h_in_currency: 1.234,
-    price_change_percentage_7d_in_currency: change7d,
   };
 }
 
-const GECKO_FIXTURE = Array.from({ length: 10 }, (_, i) => geckoMarket(i + 1, i === 0 ? 0 : 5));
-
-const LLAMA_CHAINS_FIXTURE = [
-  { name: "Solana", tvl: 8_000_000_000 },
-  { name: "Ethereum", tvl: 60_000_000_000 },
-  { name: "Base", tvl: 12_000_000_000 },
-  { name: "BSC", tvl: 6_000_000_000 },
-  { name: "Arbitrum", tvl: 4_000_000_000 },
-  { name: "Tron", tvl: 5_000_000_000 },
-  { name: "Broken", tvl: Number.NaN },
-];
-
-/**
- * 400 days of daily TVL ending today: latest 120e9, exactly 100e9 thirty days
- * earlier, exactly 80e9 a year earlier — so growth is 20% / 50% on the nose.
- */
-function llamaHistoryFixture() {
-  const latestDate = Math.floor(Date.now() / 1000 / 86_400) * 86_400;
-  const points: Array<{ date: number; tvl: number }> = [];
-  for (let back = 399; back >= 0; back--) {
-    const tvl =
-      back === 0 ? 120e9 : back === 30 ? 100e9 : back === 365 ? 80e9 : 90e9;
-    points.push({ date: latestDate - back * 86_400, tvl });
-  }
-  return points;
-}
+const MARKETS_FIXTURE = Array.from({ length: 5 }, (_, i) => geckoMarket(i + 1));
+const GLOBAL_FIXTURE = { data: { total_market_cap: { usd: 2.5e12 }, market_cap_percentage: { btc: 54.3 } } };
 
 /** Fake fetch serving canned upstream JSON by URL substring. */
 function fakeFetch(routes: Record<string, unknown>): typeof fetch {
@@ -62,91 +38,112 @@ function fakeFetch(routes: Record<string, unknown>): typeof fetch {
 }
 
 const happyRoutes = {
-  "api.coingecko.com": GECKO_FIXTURE,
-  "/v2/chains": LLAMA_CHAINS_FIXTURE,
-  "/v2/historicalChainTvl": llamaHistoryFixture(),
+  "/coins/markets": MARKETS_FIXTURE,
+  "/global": GLOBAL_FIXTURE,
 };
 
-describe("trend-data live reshape (CoinGecko)", () => {
-  it("maps the top assets into signals with real price/momentum numbers", async () => {
-    const source = new CapabilityDataSource(trendSpec, { fetchImpl: fakeFetch(happyRoutes) });
-    const payload = (await source.get()) as Record<string, any>;
-
-    expect(payload.capability).toBe("Premium Trend Data Feed");
-    expect(payload.source).toMatchObject({ live: true });
-    expect(payload.signals).toHaveLength(8); // top 8 of the 10 returned
-    expect(payload.signals[0]).toMatchObject({
-      asset: "Coin 1 (C1)",
-      priceUsd: 1000,
-      marketCapUsd: 1_000_000_000,
-      volume24hUsd: 50_000_000,
-      change24hPct: 1.23,
-      change7dPct: 0,
-      momentum: 0.5, // flat 7d week maps to mid-scale
-      confidence: "high", // rank 1
-    });
-    expect(payload.signals[3].confidence).toBe("medium"); // rank 4
-    expect(payload.signals[7].confidence).toBe("low"); // rank 8
-    expect(JSON.stringify(payload)).not.toContain("CANNED");
+describe("normalizeProxyPath (allowlist + sanitization)", () => {
+  it("accepts allowlisted CoinGecko paths and strips wrapping slashes", () => {
+    expect(normalizeProxyPath("coins/markets")).toBe("coins/markets");
+    expect(normalizeProxyPath("/coins/markets/")).toBe("coins/markets");
+    expect(normalizeProxyPath("simple/price")).toBe("simple/price");
+    expect(normalizeProxyPath("coins/bitcoin")).toBe("coins/bitcoin");
+    expect(normalizeProxyPath("coins/bitcoin/market_chart")).toBe("coins/bitcoin/market_chart");
+    expect(normalizeProxyPath("search/trending")).toBe("search/trending");
+    expect(normalizeProxyPath("global")).toBe("global");
   });
 
-  it("rejects an empty market list instead of selling a hollow payload", async () => {
-    const source = new CapabilityDataSource(trendSpec, {
-      fetchImpl: fakeFetch({ "api.coingecko.com": [] }),
-    });
-    await expect(source.get()).rejects.toThrow(/no assets/);
+  it("rejects non-allowlisted, traversal, and injection paths", () => {
+    expect(normalizeProxyPath("coins/bitcoin/tickers")).toBeNull(); // not allowlisted
+    expect(normalizeProxyPath("admin/secrets")).toBeNull();
+    expect(normalizeProxyPath("../etc/passwd")).toBeNull();
+    expect(normalizeProxyPath("coins/../../x")).toBeNull();
+    expect(normalizeProxyPath("https://evil.com/x")).toBeNull(); // ":" + host
+    expect(normalizeProxyPath("coins//markets")).toBeNull();
+    expect(normalizeProxyPath("")).toBeNull();
+  });
+
+  it("every advertised dataset's example path is allowlisted", () => {
+    for (const ds of PROXY_DATASETS) {
+      const path = ds.examplePath.split("?")[0]!;
+      expect(
+        ALLOWED_PATH_PATTERNS.some((re) => re.test(path)),
+        `${ds.id} → ${path}`,
+      ).toBe(true);
+    }
   });
 });
 
-describe("analytics live reshape (DefiLlama)", () => {
-  it("reports total TVL, 30d/1y growth, and the top chains sorted by TVL", async () => {
-    const source = new CapabilityDataSource(analyticsSpec, { fetchImpl: fakeFetch(happyRoutes) });
-    const payload = (await source.get()) as Record<string, any>;
+describe("CoinGeckoProxy.fetchDataset", () => {
+  it("forwards an allowlisted path + query to CoinGecko and wraps the body with provenance", async () => {
+    const fetchImpl = fakeFetch(happyRoutes);
+    const proxy = new CoinGeckoProxy({ fetchImpl });
+    const result = await proxy.fetchDataset("coins/markets", "vs_currency=usd&per_page=5");
 
-    expect(payload.capability).toBe("Market Analytics");
-    expect(payload.totalTvlUsd).toBe(120e9);
-    expect(payload.tvlGrowth30dPct).toBe(20); // 100e9 → 120e9
-    expect(payload.tvlGrowth1yPct).toBe(50); // 80e9 → 120e9
-    expect(payload.topChainsByTvl).toEqual([
-      { chain: "Ethereum", tvlUsd: 60_000_000_000 },
-      { chain: "Base", tvlUsd: 12_000_000_000 },
-      { chain: "Solana", tvlUsd: 8_000_000_000 },
-      { chain: "BSC", tvlUsd: 6_000_000_000 },
-      { chain: "Tron", tvlUsd: 5_000_000_000 },
-    ]);
-    expect(JSON.stringify(payload)).not.toContain("CANNED");
+    expect(result.provider).toBe("CoinGecko");
+    expect(result.endpoint).toBe("coins/markets");
+    expect(result.query).toBe("vs_currency=usd&per_page=5");
+    expect(result.live).toBe(true);
+    expect(result.url).toBe(
+      "https://api.coingecko.com/api/v3/coins/markets?vs_currency=usd&per_page=5",
+    );
+    expect(result.data).toEqual(MARKETS_FIXTURE);
   });
 
-  it("returns null growth when the history is too short to cover the window", async () => {
-    const shortHistory = llamaHistoryFixture().slice(-60); // only ~60 days
-    const source = new CapabilityDataSource(analyticsSpec, {
-      fetchImpl: fakeFetch({ ...happyRoutes, "/v2/historicalChainTvl": shortHistory }),
-    });
-    const payload = (await source.get()) as Record<string, any>;
-    expect(payload.tvlGrowth30dPct).toBe(20);
-    expect(payload.tvlGrowth1yPct).toBeNull();
+  it("forwards a different dataset (the buyer picks the path)", async () => {
+    const proxy = new CoinGeckoProxy({ fetchImpl: fakeFetch(happyRoutes) });
+    const result = await proxy.fetchDataset("global");
+    expect(result.endpoint).toBe("global");
+    expect(result.data).toEqual(GLOBAL_FIXTURE);
+  });
+
+  it("sends the API key header when configured", async () => {
+    const fetchImpl = fakeFetch(happyRoutes);
+    const proxy = new CoinGeckoProxy({ fetchImpl, apiKey: "secret-key" });
+    await proxy.fetchDataset("global");
+    expect(fetchImpl).toHaveBeenCalledWith(
+      expect.stringContaining("/global"),
+      expect.objectContaining({
+        headers: expect.objectContaining({ "x-cg-demo-api-key": "secret-key" }),
+      }),
+    );
+  });
+
+  it("rejects a disallowed path before touching the network", async () => {
+    const fetchImpl = fakeFetch(happyRoutes);
+    const proxy = new CoinGeckoProxy({ fetchImpl });
+    await expect(proxy.fetchDataset("admin/secrets")).rejects.toBeInstanceOf(DisallowedPathError);
+    expect(fetchImpl).not.toHaveBeenCalled();
   });
 });
 
 describe("caching + resilience", () => {
-  it("serves from the fresh cache within the TTL (one upstream fetch)", async () => {
+  it("serves a path from the fresh cache within the TTL (one upstream fetch)", async () => {
     const fetchImpl = fakeFetch(happyRoutes);
-    const source = new CapabilityDataSource(trendSpec, { fetchImpl, freshTtlMs: 60_000 });
-    const first = await source.get();
-    const second = await source.get();
+    const proxy = new CoinGeckoProxy({ fetchImpl, freshTtlMs: 60_000 });
+    const first = await proxy.fetchDataset("coins/markets", "vs_currency=usd");
+    const second = await proxy.fetchDataset("coins/markets", "vs_currency=usd");
     expect(second).toBe(first);
     expect(fetchImpl).toHaveBeenCalledTimes(1);
   });
 
-  it("refetches once the TTL has passed", async () => {
+  it("caches per path+query, not globally", async () => {
     const fetchImpl = fakeFetch(happyRoutes);
-    const source = new CapabilityDataSource(trendSpec, { fetchImpl, freshTtlMs: 0 });
-    await source.get();
-    await source.get();
+    const proxy = new CoinGeckoProxy({ fetchImpl, freshTtlMs: 60_000 });
+    await proxy.fetchDataset("coins/markets", "vs_currency=usd");
+    await proxy.fetchDataset("global"); // different key → a second fetch
     expect(fetchImpl).toHaveBeenCalledTimes(2);
   });
 
-  it("falls back to the last good payload labeled stale when the upstream dies", async () => {
+  it("refetches once the TTL has passed", async () => {
+    const fetchImpl = fakeFetch(happyRoutes);
+    const proxy = new CoinGeckoProxy({ fetchImpl, freshTtlMs: 0 });
+    await proxy.fetchDataset("global");
+    await proxy.fetchDataset("global");
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+  });
+
+  it("falls back to that path's last good payload labeled stale when the upstream dies", async () => {
     let healthy = true;
     const good = fakeFetch(happyRoutes);
     const fetchImpl = (async (input: string | URL, init?: RequestInit) => {
@@ -154,21 +151,23 @@ describe("caching + resilience", () => {
       return good(input, init);
     }) as typeof fetch;
 
-    const source = new CapabilityDataSource(trendSpec, { fetchImpl, freshTtlMs: 0 });
-    const live = (await source.get()) as Record<string, any>;
+    const proxy = new CoinGeckoProxy({ fetchImpl, freshTtlMs: 0 });
+    const live = await proxy.fetchDataset("coins/markets");
     expect(live.stale).toBeUndefined();
+    expect(live.live).toBe(true);
 
     healthy = false;
-    const fallback = (await source.get()) as Record<string, any>;
+    const fallback = await proxy.fetchDataset("coins/markets");
     expect(fallback.stale).toBe(true);
+    expect(fallback.live).toBe(false);
     expect(fallback.staleNote).toMatch(/last good live snapshot/);
-    expect(fallback.signals).toEqual(live.signals); // the cached real numbers
+    expect(fallback.data).toEqual(live.data); // the cached real body
   });
 
   it("treats a non-2xx upstream response as a failure", async () => {
     const fetchImpl = (async () => new Response("rate limited", { status: 429 })) as typeof fetch;
-    const source = new CapabilityDataSource(trendSpec, { fetchImpl });
-    await expect(source.get()).rejects.toThrow(/HTTP 429/);
+    const proxy = new CoinGeckoProxy({ fetchImpl });
+    await expect(proxy.fetchDataset("global")).rejects.toThrow(/HTTP 429/);
   });
 
   it("aborts a hung upstream via the request timeout", async () => {
@@ -176,22 +175,15 @@ describe("caching + resilience", () => {
       new Promise((_resolve, reject) => {
         init?.signal?.addEventListener("abort", () => reject(init.signal!.reason));
       })) as typeof fetch;
-    const source = new CapabilityDataSource(trendSpec, { fetchImpl, timeoutMs: 25 });
-    await expect(source.get()).rejects.toThrow(/timeout|timed out|abort/i);
+    const proxy = new CoinGeckoProxy({ fetchImpl, timeoutMs: 25 });
+    await expect(proxy.fetchDataset("global")).rejects.toThrow(/timeout|timed out|abort/i);
   });
 
   it("throws when the upstream fails and no snapshot exists yet", async () => {
     const fetchImpl = (async () => {
       throw new Error("network unreachable");
     }) as typeof fetch;
-    const source = new CapabilityDataSource(trendSpec, { fetchImpl });
-    await expect(source.get()).rejects.toThrow(/network unreachable/);
-  });
-});
-
-describe("createDataSources", () => {
-  it("builds one source per catalog capability", () => {
-    const sources = createDataSources({ fetchImpl: fakeFetch(happyRoutes) });
-    expect([...sources.keys()].sort()).toEqual(["analytics", "trend-data"]);
+    const proxy = new CoinGeckoProxy({ fetchImpl });
+    await expect(proxy.fetchDataset("global")).rejects.toThrow(/network unreachable/);
   });
 });

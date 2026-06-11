@@ -2,7 +2,7 @@ import { config as loadEnv } from "dotenv";
 import { fileURLToPath } from "node:url";
 import { dirname, resolve } from "node:path";
 import { createCapabilityApp } from "./app.js";
-import { createDataSources } from "./live.js";
+import { CoinGeckoProxy, PROXY_BASE, PROXY_DATASETS } from "./live.js";
 
 // Load the repo-root .env (single source of truth from myTasks.md).
 const here = dirname(fileURLToPath(import.meta.url));
@@ -29,10 +29,13 @@ const payTo =
   process.env.SELLER_ADDRESS?.trim() ||
   "0x000000000000000000000000000000000000dEaD";
 
-// Live upstream data sources (CoinGecko / DefiLlama) behind the paywall.
-const dataSources = createDataSources({
+// The live CoinGecko proxy behind the paywall. CoinGecko's free tier is keyless
+// but rate-limited; a Demo key (x-cg-demo-api-key) raises the limit.
+const proxy = new CoinGeckoProxy({
   timeoutMs: Number(process.env.CAPABILITIES_UPSTREAM_TIMEOUT_MS ?? 8_000),
   freshTtlMs: Number(process.env.CAPABILITIES_CACHE_TTL_MS ?? 60_000),
+  apiKey: process.env.COINGECKO_API_KEY,
+  apiKeyHeader: process.env.COINGECKO_API_KEY_HEADER,
 });
 
 const app = createCapabilityApp({
@@ -40,23 +43,27 @@ const app = createCapabilityApp({
   facilitatorUrl,
   network,
   syncFacilitatorOnStart: true,
-  dataSources,
+  proxy,
   // Defaults to a real HTTPFacilitatorClient({ url: facilitatorUrl }); the live
   // erc7710 settle (single- and multi-hop) is proven, so the temporary
   // verify/settle logging wrapper that lived here has been removed.
 });
 
 app.listen(PORT, () => {
-  console.log(`[capabilities] x402 seller on http://localhost:${PORT} (${network})`);
+  console.log(`[capabilities] x402 CoinGecko proxy on http://localhost:${PORT} (${network})`);
   console.log(`[capabilities] payTo=${payTo} facilitator=${facilitatorUrl}`);
-  // Warm every capability's cache so the stale-fallback exists before the
-  // first paid request — an upstream outage then degrades, never 502s.
-  for (const [id, source] of dataSources) {
-    void source
-      .get()
-      .then(() => console.log(`[capabilities] live data warmed: ${id}`))
-      .catch((err) =>
-        console.warn(`[capabilities] live data warm-up failed for ${id}:`, err?.message ?? err),
-      );
-  }
+  console.log(
+    `[capabilities] proxy menu at GET ${PROXY_BASE} (${PROXY_DATASETS.length} datasets)`,
+  );
+  // Warm one representative path so a stale-fallback exists before the first
+  // paid request — an upstream outage then degrades, never 502s.
+  void proxy
+    .fetchDataset(
+      "coins/markets",
+      "vs_currency=usd&order=market_cap_desc&per_page=10&price_change_percentage=24h,7d",
+    )
+    .then(() => console.log("[capabilities] live CoinGecko data warmed: coins/markets"))
+    .catch((err) =>
+      console.warn("[capabilities] live data warm-up failed:", err?.message ?? err),
+    );
 });
