@@ -5,6 +5,7 @@ import {
   StructuredReasoningAdapter,
   mapAgentActions,
   mapOrgPlan,
+  mapReport,
   type CompleteArgs,
   type StructuredLLM,
 } from "./core.js";
@@ -176,6 +177,49 @@ describe("mapAgentActions", () => {
   });
 });
 
+describe("mapReport", () => {
+  const RAW = {
+    title: "NFT Gaming Market 2026",
+    summary: "Key findings.",
+    sections: [
+      {
+        heading: "Market trends",
+        body: "BTC at $62k.\n\nMomentum is positive.",
+        sourceCapabilityIds: ["cap_1", "cap_1", "cap_ghost"],
+      },
+    ],
+  };
+
+  it("maps a valid report and dedupes citations", () => {
+    const report = mapReport(RAW, ["cap_1", "cap_2"]);
+    expect(report.title).toBe("NFT Gaming Market 2026");
+    expect(report.sections).toHaveLength(1);
+    // Duplicate citation collapsed; only known capability ids survive.
+    expect(report.sections[0]!.sourceCapabilityIds).toEqual(["cap_1"]);
+  });
+
+  it("drops invented citations — only ids of real purchases survive", () => {
+    const report = mapReport(RAW, ["cap_2"]); // cap_1 was never purchased
+    expect(report.sections[0]!.sourceCapabilityIds).toEqual([]);
+  });
+
+  it("rejects malformed reports", () => {
+    expect(() => mapReport(null, [])).toThrow(ReasoningError);
+    expect(() => mapReport({ summary: "s", sections: [] }, [])).toThrow(
+      /title/,
+    );
+    expect(() => mapReport({ title: "t", sections: [{}] }, [])).toThrow(
+      /summary/,
+    );
+    expect(() => mapReport({ title: "t", summary: "s", sections: [] }, [])).toThrow(
+      /non-empty/,
+    );
+    expect(() =>
+      mapReport({ title: "t", summary: "s", sections: [{ heading: "h" }] }, []),
+    ).toThrow(/heading\/body/);
+  });
+});
+
 describe("StructuredReasoningAdapter (fake LLM — no network)", () => {
   /** Canned StructuredLLM that returns per-schema fixtures and records calls. */
   function fakeLLM(bySchema: Record<string, unknown>): {
@@ -252,5 +296,47 @@ describe("StructuredReasoningAdapter (fake LLM — no network)", () => {
     await expect(
       adapter.planOrg({ goal: "x", budget: MISSION_BUDGET }),
     ).rejects.toThrow(ReasoningError);
+  });
+
+  it("synthesizeReport injects the purchased payloads as cited sources", async () => {
+    const { llm, calls } = fakeLLM({
+      mission_report: {
+        title: "Findings",
+        summary: "From real data.",
+        sections: [
+          {
+            heading: "Trends",
+            body: "BTC momentum is up.",
+            sourceCapabilityIds: ["cap_7", "cap_invented"],
+          },
+        ],
+      },
+    });
+    const adapter = new StructuredReasoningAdapter(llm);
+
+    const report = await adapter.synthesizeReport({
+      goal: "Research the NFT gaming market",
+      sources: [
+        {
+          capabilityId: "cap_7",
+          name: "Premium Trend Data Feed",
+          buyerRole: "Research Agent",
+          data: { assets: [{ symbol: "BTC", priceUsd: 62572 }] },
+        },
+      ],
+    });
+
+    // The actual purchased payload — not a description of it — is in the prompt,
+    // keyed by the capabilityId the model must cite.
+    const call = calls[0]!;
+    expect(call.schemaName).toBe("mission_report");
+    expect(call.user).toContain("Research the NFT gaming market");
+    expect(call.user).toContain("capabilityId=cap_7");
+    expect(call.user).toContain('"priceUsd": 62572');
+    expect(call.user).toContain('purchasedBy="Research Agent"');
+
+    // Citations validated against the real sources (invented id dropped).
+    expect(report.title).toBe("Findings");
+    expect(report.sections[0]!.sourceCapabilityIds).toEqual(["cap_7"]);
   });
 });

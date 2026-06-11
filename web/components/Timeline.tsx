@@ -78,6 +78,12 @@ function describe(
       return { tone: "revoke", title: `Blocked ${event.payload.name}`, detail: "over budget cap" };
     case "budget.spent":
       return { tone: "spend", title: `Spent ${usdc(event.payload.amount)}`, detail: event.payload.reason };
+    case "report.synthesizing":
+      return { tone: "authority", title: `${roleOf(event.payload.agentId)} writing report`, detail: "synthesizing from purchased data" };
+    case "report.completed":
+      return { tone: "active", title: "Report completed", detail: event.payload.title };
+    case "report.failed":
+      return { tone: "revoke", title: "Report synthesis failed", detail: event.payload.reason };
     case "transaction.updated":
       return { tone: event.payload.status === "failed" ? "revoke" : "muted", title: `Tx ${event.payload.kind} ${event.payload.status}` };
   }

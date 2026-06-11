@@ -4,6 +4,7 @@ import type {
   Capability,
   Delegation,
   Mission,
+  MissionReport,
   MissionSnapshot,
   Transaction,
 } from "@authorityos/shared";
@@ -25,6 +26,15 @@ export interface MissionState {
   capabilities: Map<string, Capability>;
   transactions: Map<string, Transaction>;
   /**
+   * The actual payload each x402 purchase returned, keyed by capability id.
+   * Engine-internal working data for the report synthesis step (the payloads
+   * are injected into the synthesis prompt as sources) — deliberately NOT part
+   * of the snapshot; what ships to clients is the report that cites them.
+   */
+  capabilityData: Map<string, unknown>;
+  /** The synthesized mission report (the artifact), once synthesis completes. */
+  report: MissionReport | null;
+  /**
    * Append-only, ordered log of every authority event emitted for this mission.
    * The current-state maps above are the *fold* of this log; the log itself is
    * what the timeline view replays — it survives dissolution (when the graph
@@ -44,6 +54,8 @@ export class Store {
       delegations: new Map(),
       capabilities: new Map(),
       transactions: new Map(),
+      capabilityData: new Map(),
+      report: null,
       events: [],
     };
     this.missions.set(mission.id, state);
@@ -83,6 +95,7 @@ export class Store {
       delegations: [...s.delegations.values()],
       capabilities: [...s.capabilities.values()],
       transactions: [...s.transactions.values()],
+      report: s.report,
     };
   }
 

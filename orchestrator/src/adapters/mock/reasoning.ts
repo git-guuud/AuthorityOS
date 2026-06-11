@@ -16,6 +16,8 @@ import type {
   PlanAgentActionsInput,
   PlanOrgInput,
   ReasoningPort,
+  SynthesizeReportInput,
+  SynthesizedReport,
 } from "../../ports/index.js";
 import {
   capabilityEndpoint,
@@ -78,5 +80,27 @@ export class MockReasoningAdapter implements ReasoningPort {
 
     // Everyone else just does their work and reports done (terminates spawning).
     return [{ type: "report-done", summary: `[MOCK] ${agentRole} complete.` }];
+  }
+
+  /**
+   * Deterministic synthesized report: one section per purchased source, each
+   * citing exactly the capability it was built from — so the engine's report
+   * flow (events, snapshot, provenance) is exercised without an LLM.
+   */
+  async synthesizeReport({
+    goal,
+    sources,
+  }: SynthesizeReportInput): Promise<SynthesizedReport> {
+    return {
+      title: `[MOCK] Research Report: ${goal}`,
+      summary: `[MOCK] Findings synthesized from ${sources.length} purchased data source(s).`,
+      sections: sources.map((s) => ({
+        heading: `[MOCK] Findings from ${s.name}`,
+        body:
+          `[MOCK] Analysis written from the "${s.name}" payload purchased by the ` +
+          `${s.buyerRole} via x402.`,
+        sourceCapabilityIds: [s.capabilityId],
+      })),
+    };
   }
 }

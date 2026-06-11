@@ -113,6 +113,7 @@ function snapshot(p: Partial<MissionSnapshot> = {}): MissionSnapshot {
     delegations: [],
     capabilities: [],
     transactions: [],
+    report: null,
     ...p,
   };
 }
@@ -201,6 +202,46 @@ describe("reduceAuthorityEvent", () => {
       );
       expect(s.capabilities.get("c2")?.status).toBe("failed");
       expect(s.capabilities.get("c2")?.paymentTxId).toBeNull();
+    });
+  });
+
+  describe("report", () => {
+    const report = {
+      missionId: MISSION_ID,
+      authorAgentId: "a_mgr",
+      title: "Findings",
+      summary: "From purchased data.",
+      sections: [
+        { heading: "Trends", body: "Up.", sourceCapabilityIds: ["c1"] },
+      ],
+      createdAt: AT,
+    };
+
+    it("tracks synthesis lifecycle and lands the completed report", () => {
+      let s = reduce(emptyAuthorityGraphState(), event("report.synthesizing", { agentId: "a_mgr" }, 1));
+      expect(s.reportStatus).toBe("synthesizing");
+      expect(s.report).toBeNull();
+
+      s = reduce(s, event("report.completed", report, 2));
+      expect(s.reportStatus).toBe("completed");
+      expect(s.report?.title).toBe("Findings");
+      expect(s.report?.sections[0]?.sourceCapabilityIds).toEqual(["c1"]);
+    });
+
+    it("marks a failed synthesis without losing the rest of the graph", () => {
+      let s = reduce(emptyAuthorityGraphState(), event("agent.spawned", agent({ id: "a1" }), 1));
+      s = reduce(s, event("report.synthesizing", { agentId: "a_mgr" }, 2));
+      s = reduce(s, event("report.failed", { agentId: "a_mgr", reason: "venice flake" }, 3));
+      expect(s.reportStatus).toBe("failed");
+      expect(s.report).toBeNull();
+      expect(s.agents.size).toBe(1);
+    });
+
+    it("seeds the report from a snapshot (reload mid- or post-mission)", () => {
+      const s = seed(snapshot({ report }));
+      expect(s.report?.title).toBe("Findings");
+      expect(s.reportStatus).toBe("completed");
+      expect(seed(snapshot()).reportStatus).toBe("idle");
     });
   });
 

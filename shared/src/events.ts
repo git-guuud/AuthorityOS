@@ -12,6 +12,7 @@ import type {
   Capability,
   Delegation,
   Mission,
+  MissionReport,
   Transaction,
 } from "./domain.js";
 
@@ -28,6 +29,9 @@ export type AuthorityEventType =
   | "capability.acquired"
   | "capability.failed"
   | "budget.spent"
+  | "report.synthesizing"
+  | "report.completed"
+  | "report.failed"
   | "transaction.updated";
 
 interface BaseEvent<T extends AuthorityEventType, P> {
@@ -56,6 +60,11 @@ export type AuthorityEvent =
       "budget.spent",
       { agentId: string; amount: string; reason: string }
     >
+  /** The Manager (Venice) started writing the report from the purchased data. */
+  | BaseEvent<"report.synthesizing", { agentId: string }>
+  | BaseEvent<"report.completed", MissionReport>
+  /** Synthesis failed; the mission still completes (the receipts remain). */
+  | BaseEvent<"report.failed", { agentId: string; reason: string }>
   | BaseEvent<"transaction.updated", Transaction>;
 
 /** Narrowing helper for client-side reducers. */

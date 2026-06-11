@@ -1,11 +1,14 @@
 /**
  * ReasoningPort — the Venice-driven "operating system for organizational design".
  *
- * Two responsibilities, mirroring the demo flow:
+ * Three responsibilities, mirroring the demo flow:
  *   1. planOrg        — given (goal, budget), design the institution: which
  *                       specialists to create and how to split the budget.
  *   2. planAgentActions — given a single agent's subtask, decide its next moves
  *                       (do work / buy a capability / spawn a sub-agent / done).
+ *   3. synthesizeReport — after the purchases complete, write the mission's
+ *                       actual artifact: a research report whose claims cite
+ *                       the purchased capability payloads as sources.
  *
  * Real adapter (Day 4) calls Venice and validates output against a strict JSON
  * schema. The mock adapter returns a deterministic, demo-friendly plan.
@@ -60,9 +63,44 @@ export interface PlanAgentActionsInput {
   budget: Budget;
 }
 
+/**
+ * One purchased capability payload handed to report synthesis as a source.
+ * `capabilityId` is the provenance key: the report's sections cite it, and the
+ * client resolves it to the x402 settle tx that bought the data.
+ */
+export interface ReportSource {
+  capabilityId: string;
+  /** Capability display name, e.g. "Premium Trend Data Feed". */
+  name: string;
+  /** Role of the agent that bought it. */
+  buyerRole: string;
+  /** The actual payload the x402 purchase returned. */
+  data: unknown;
+}
+
+export interface SynthesizeReportInput {
+  goal: string;
+  sources: ReportSource[];
+}
+
+/** The synthesized report, before the engine stamps mission/author/createdAt. */
+export interface SynthesizedReport {
+  title: string;
+  /** Executive summary / abstract. */
+  summary: string;
+  sections: Array<{
+    heading: string;
+    body: string;
+    /** Which sources (by capabilityId) back this section's claims. */
+    sourceCapabilityIds: string[];
+  }>;
+}
+
 export interface ReasoningPort {
   /** Manager Agent designs the institution for a mission. */
   planOrg(input: PlanOrgInput): Promise<OrgPlan>;
   /** A specialist decides its next actions, in order. */
   planAgentActions(input: PlanAgentActionsInput): Promise<AgentAction[]>;
+  /** The Manager writes the mission's report from the purchased payloads. */
+  synthesizeReport(input: SynthesizeReportInput): Promise<SynthesizedReport>;
 }

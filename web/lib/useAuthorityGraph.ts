@@ -7,6 +7,7 @@ import type {
   Capability,
   Delegation,
   Mission,
+  MissionReport,
   MissionSnapshot,
   Transaction,
 } from "@authorityos/shared";
@@ -34,6 +35,10 @@ export interface AuthorityGraphState {
   transactions: Map<string, Transaction>;
   /** Latest budget spend, drives the edge spend-pulse; null until first spend. */
   lastSpend: SpendPulse | null;
+  /** The mission's synthesized research report (the artifact), once completed. */
+  report: MissionReport | null;
+  /** Report synthesis lifecycle: idle until the Manager starts writing. */
+  reportStatus: "idle" | "synthesizing" | "completed" | "failed";
   connected: boolean;
 }
 
@@ -44,6 +49,8 @@ const empty = (): AuthorityGraphState => ({
   capabilities: new Map(),
   transactions: new Map(),
   lastSpend: null,
+  report: null,
+  reportStatus: "idle",
   connected: false,
 });
 
@@ -61,6 +68,8 @@ function seedFromSnapshot(snap: MissionSnapshot): AuthorityGraphState {
     capabilities: new Map(snap.capabilities.map((c) => [c.id, c])),
     transactions: new Map(snap.transactions.map((t) => [t.id, t])),
     lastSpend: null,
+    report: snap.report ?? null,
+    reportStatus: snap.report ? "completed" : "idle",
     connected: false,
   };
 }
@@ -119,6 +128,12 @@ function reduce(
           reason: event.payload.reason,
         },
       };
+    case "report.synthesizing":
+      return { ...state, reportStatus: "synthesizing" };
+    case "report.completed":
+      return { ...state, report: event.payload, reportStatus: "completed" };
+    case "report.failed":
+      return { ...state, reportStatus: "failed" };
     case "transaction.updated": {
       const transactions = new Map(state.transactions);
       transactions.set(event.payload.id, event.payload);
@@ -194,6 +209,9 @@ export function useAuthorityGraph(missionId?: string): AuthorityGraphState {
       "capability.acquired",
       "capability.failed",
       "budget.spent",
+      "report.synthesizing",
+      "report.completed",
+      "report.failed",
       "transaction.updated",
     ];
     for (const t of types) es.addEventListener(t, onMessage);

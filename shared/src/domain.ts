@@ -179,6 +179,40 @@ export interface Capability {
   createdAt: ISODateTime;
 }
 
+// ─── Mission report (the artifact the institution produces) ─────────────────
+
+/**
+ * One section of the synthesized research report. Every claim's provenance is
+ * carried as capability ids: each id resolves (client-side) to the purchased
+ * capability and, through its `paymentTxId`, to the on-chain x402 settle that
+ * bought the underlying data — so a section's numbers are one click from
+ * BaseScan.
+ */
+export interface ReportSection {
+  heading: string;
+  /** Prose paragraphs (plain text; blank-line separated). */
+  body: string;
+  /** Capabilities whose purchased data backs this section's claims. */
+  sourceCapabilityIds: string[];
+}
+
+/**
+ * The mission's final artifact: a research report the Manager (Venice) writes
+ * from the data the institution actually purchased. Produced by the report
+ * synthesis step after capability purchases complete, before dissolution —
+ * it (and the receipts) is what remains when the institution dissolves.
+ */
+export interface MissionReport {
+  missionId: string;
+  /** Agent that wrote the report (the Manager). */
+  authorAgentId: string;
+  title: string;
+  /** Executive summary / abstract. */
+  summary: string;
+  sections: ReportSection[];
+  createdAt: ISODateTime;
+}
+
 // ─── Transaction (on-chain authority action) ─────────────────────────────────
 
 export type TxKind =
@@ -219,4 +253,6 @@ export interface MissionSnapshot {
   delegations: Delegation[];
   capabilities: Capability[];
   transactions: Transaction[];
+  /** The synthesized research report, once the synthesis step completes. */
+  report: MissionReport | null;
 }

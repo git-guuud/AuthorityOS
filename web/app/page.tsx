@@ -5,6 +5,7 @@ import type { Mission } from "@authorityos/shared";
 import { AuthorityGraph } from "@/components/AuthorityGraph";
 import { ConnectWallet } from "@/components/ConnectWallet";
 import { MissionPanel } from "@/components/MissionPanel";
+import { ReportPanel } from "@/components/ReportPanel";
 import { Timeline } from "@/components/Timeline";
 import { useAuthorityGraph } from "@/lib/useAuthorityGraph";
 import { useMissionTimeline } from "@/lib/useMissionTimeline";
@@ -35,8 +36,17 @@ export default function Home() {
     capabilities,
     transactions,
     lastSpend,
+    report,
+    reportStatus,
     connected,
   } = useAuthorityGraph(missionId);
+
+  // The artifact panel slides in when report synthesis starts and stays for
+  // the report + ledger; the user can dismiss and re-open it.
+  const [artifactHidden, setArtifactHidden] = useState(false);
+  useEffect(() => setArtifactHidden(false), [missionId]);
+  const artifactAvailable = reportStatus !== "idle";
+  const showArtifact = artifactAvailable && !artifactHidden;
 
   // The append-only authority history — stays populated after the graph
   // dissolves, and rebuilds from the server log on reload.
@@ -102,7 +112,26 @@ export default function Home() {
             lastSpend={lastSpend}
           />
           <Timeline events={timeline} />
+          {artifactAvailable && artifactHidden && (
+            <button
+              onClick={() => setArtifactHidden(false)}
+              className="absolute right-4 top-4 z-10 rounded-lg border border-edge bg-panel/95 px-3 py-1.5 text-xs text-slate-300 shadow-xl backdrop-blur transition hover:border-authority hover:text-authority"
+            >
+              📄 Mission artifact
+            </button>
+          )}
         </section>
+        {showArtifact && (
+          <ReportPanel
+            report={report}
+            reportStatus={reportStatus}
+            agents={agents}
+            delegations={delegations}
+            capabilities={capabilities}
+            transactions={transactions}
+            onClose={() => setArtifactHidden(true)}
+          />
+        )}
       </div>
     </main>
   );

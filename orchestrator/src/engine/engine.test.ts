@@ -3,6 +3,7 @@ import type {
   AuthorityEvent,
   Delegation,
   Mission,
+  MissionReport,
   Transaction,
 } from "@authorityos/shared";
 import { Store } from "../store.js";
@@ -301,6 +302,142 @@ describe("OrchestrationEngine (mock ports)", () => {
     expect(research.budget.remaining).toBe("0");
   });
 
+  it("synthesizes the mission report from the purchased payloads", async () => {
+    const { store, engine, log } = setup();
+    const mission = newMission();
+    store.create(mission);
+
+    await engine.runMission(mission);
+
+    const snap = store.snapshot(mission.id)!;
+    expect(snap.mission.status).toBe("completed");
+
+    // The report exists in the snapshot and is authored by the Manager.
+    const report: MissionReport = snap.report!;
+    expect(report).not.toBeNull();
+    const manager = snap.agents.find((a) => a.kind === "manager")!;
+    expect(report.missionId).toBe(mission.id);
+    expect(report.authorAgentId).toBe(manager.id);
+    expect(report.title.length).toBeGreaterThan(0);
+    expect(report.sections.length).toBeGreaterThan(0);
+
+    // Provenance: every cited source resolves to an ACQUIRED capability — the
+    // chain a client follows to the x402 settle tx.
+    const acquiredIds = new Set(
+      snap.capabilities.filter((c) => c.status === "acquired").map((c) => c.id),
+    );
+    const cited = report.sections.flatMap((s) => s.sourceCapabilityIds);
+    expect(cited.length).toBeGreaterThan(0);
+    for (const id of cited) expect(acquiredIds.has(id)).toBe(true);
+
+    // Event flow: synthesizing fires after the purchase and before dissolution;
+    // completed carries the stored report.
+    const synthesizing = log.find((e) => e.type === "report.synthesizing")!;
+    const completed = log.find((e) => e.type === "report.completed")!;
+    expect(synthesizing.payload).toEqual({ agentId: manager.id });
+    expect(completed.payload).toEqual(report);
+    const acquiredSeq = log.find((e) => e.type === "capability.acquired")!.seq;
+    const dissolvingSeq = log.find(
+      (e) =>
+        e.type === "mission.updated" &&
+        (e.payload as Mission).status === "dissolving",
+    )!.seq;
+    expect(synthesizing.seq).toBeGreaterThan(acquiredSeq);
+    expect(completed.seq).toBeGreaterThan(synthesizing.seq);
+    expect(completed.seq).toBeLessThan(dissolvingSeq);
+    expect(log.some((e) => e.type === "report.failed")).toBe(false);
+  });
+
+  it("hands the actual purchased payloads to synthesis as sources", async () => {
+    const { store, events } = setup();
+    const ports = createMockPorts();
+    let seen: unknown;
+    const original = ports.reasoning.synthesizeReport.bind(ports.reasoning);
+    ports.reasoning.synthesizeReport = (input) => {
+      seen = input;
+      return original(input);
+    };
+    const engine = new OrchestrationEngine({
+      store,
+      events,
+      ports,
+      clock: fixedClock,
+      ids: countingIds(),
+    });
+    const mission = newMission();
+    store.create(mission);
+
+    await engine.runMission(mission);
+
+    const input = seen as {
+      goal: string;
+      sources: Array<{ capabilityId: string; name: string; buyerRole: string; data: unknown }>;
+    };
+    expect(input.goal).toBe(mission.goal);
+    // One source per acquired capability, carrying the payload the x402
+    // purchase actually returned (the mock adapter's canned data shape).
+    const snap = store.snapshot(mission.id)!;
+    const acquired = snap.capabilities.filter((c) => c.status === "acquired");
+    expect(input.sources).toHaveLength(acquired.length);
+    expect(input.sources[0]!.capabilityId).toBe(acquired[0]!.id);
+    expect(input.sources[0]!.name).toBe(acquired[0]!.name);
+    expect(input.sources[0]!.buyerRole).toBe("Research Agent");
+    expect(input.sources[0]!.data).toMatchObject({ capability: acquired[0]!.name });
+  });
+
+  it("survives a synthesis failure: report.failed, mission still completes", async () => {
+    const { store, events, log } = setup();
+    const ports = createMockPorts();
+    ports.reasoning.synthesizeReport = () =>
+      Promise.reject(new Error("venice flake"));
+    const engine = new OrchestrationEngine({
+      store,
+      events,
+      ports,
+      clock: fixedClock,
+      ids: countingIds(),
+    });
+    const mission = newMission();
+    store.create(mission);
+
+    await engine.runMission(mission);
+
+    const snap = store.snapshot(mission.id)!;
+    expect(snap.mission.status).toBe("completed");
+    expect(snap.report).toBeNull();
+    // The institution still dissolved (the receipts remain).
+    expect(snap.delegations.every((d) => d.status === "revoked")).toBe(true);
+
+    const failed = log.find((e) => e.type === "report.failed")!;
+    expect(failed.payload).toMatchObject({ reason: "venice flake" });
+    expect(log.some((e) => e.type === "report.completed")).toBe(false);
+  });
+
+  it("skips synthesis when nothing was purchased (no sources, no report events)", async () => {
+    const { store, events, log } = setup();
+    const ports = createMockPorts();
+    // No agent buys anything — there is no purchased data to write from.
+    ports.reasoning.planAgentActions = ({ agentRole }) =>
+      Promise.resolve([
+        { type: "report-done" as const, summary: `${agentRole} done` },
+      ]);
+    const engine = new OrchestrationEngine({
+      store,
+      events,
+      ports,
+      clock: fixedClock,
+      ids: countingIds(),
+    });
+    const mission = newMission();
+    store.create(mission);
+
+    await engine.runMission(mission);
+
+    expect(store.snapshot(mission.id)!.mission.status).toBe("completed");
+    expect(store.snapshot(mission.id)!.report).toBeNull();
+    expect(log.some((e) => e.type.startsWith("report."))).toBe(false);
+  });
+
   it("records a failure as mission.status = failed", async () => {
     const { store, events } = setup();
     // Engine whose reasoning port throws during planning.
@@ -382,8 +519,10 @@ describe("OrchestrationEngine (mock ports)", () => {
     expect(snap.capabilities[0]!.name).toBe("Premium Trend Data Feed");
     expect(snap.agents.find((a) => a.id === manager.id)!.budget.spent).toBe("500000");
 
-    // The reasoning brain is bypassed — no plan was requested for the proof.
+    // The reasoning brain is bypassed — no plan was requested for the proof,
+    // and no report synthesis either (the proof is deterministic plumbing).
     expect(log.some((e) => e.type === "agent.spawned")).toBe(true);
+    expect(log.some((e) => e.type.startsWith("report."))).toBe(false);
 
     // Lifecycle still runs the full status arc and dissolves the one delegation.
     const statuses = log

@@ -12,6 +12,8 @@
  *     → executing: delegate Manager + specialists (DelegationPort)
  *                  each specialist runs its action plan — may buy a capability
  *                  (PaymentPort / x402) or spawn a sub-agent (redelegation)
+ *                  then: the Manager synthesizes the mission report from the
+ *                  purchased payloads (ReasoningPort) — the artifact that remains
  *     → dissolving: revoke every delegation, agents fade
  *     → completed
  */
@@ -26,6 +28,7 @@ import type {
   Caveat,
   Delegation,
   Mission,
+  MissionReport,
   MissionStatus,
   TokenAmount,
   Transaction,
@@ -37,6 +40,7 @@ import type {
   EventSink,
   IdGenerator,
   Ports,
+  ReportSource,
   TxReceipt,
 } from "../ports/index.js";
 
@@ -185,6 +189,10 @@ export class OrchestrationEngine {
       work.push(...spawned);
     }
 
+    // All purchases are in → the Manager writes the mission's actual artifact
+    // (a research report citing the purchased payloads as sources).
+    await this.synthesizeReport(state, manager);
+
     // Mission done → dissolve the institution back to the root account.
     await clock.sleep(400);
     this.setMissionStatus(state, "dissolving");
@@ -306,6 +314,54 @@ export class OrchestrationEngine {
     }
 
     return spawned;
+  }
+
+  /**
+   * Report synthesis — the mission's artifact. The Manager (the ReasoningPort
+   * brain) writes the research report from the payloads the institution actually
+   * purchased; each section cites the capability ids its claims came from, so a
+   * claim resolves through the capability's payment tx to the on-chain settle.
+   *
+   * Resilient by design: a synthesis failure (e.g. a Venice flake) publishes
+   * `report.failed` and lets the mission continue to dissolve — the receipts
+   * remain even if the artifact doesn't.
+   */
+  private async synthesizeReport(
+    state: MissionState,
+    manager: Agent,
+  ): Promise<void> {
+    // Sources = every acquired capability whose purchased payload we retained.
+    const sources: ReportSource[] = [...state.capabilities.values()]
+      .filter((c) => c.status === "acquired" && state.capabilityData.has(c.id))
+      .map((c) => ({
+        capabilityId: c.id,
+        name: c.name,
+        buyerRole: state.agents.get(c.ownerAgentId)?.role ?? "Unknown Agent",
+        data: state.capabilityData.get(c.id),
+      }));
+    if (sources.length === 0) return; // nothing was bought — no report to write
+
+    this.publish(state, "report.synthesizing", { agentId: manager.id });
+    try {
+      const synthesized = await this.deps.ports.reasoning.synthesizeReport({
+        goal: state.mission.goal,
+        sources,
+      });
+      const report: MissionReport = {
+        ...synthesized,
+        missionId: state.mission.id,
+        authorAgentId: manager.id,
+        createdAt: this.deps.clock.now(),
+      };
+      state.report = report;
+      this.publish(state, "report.completed", report);
+    } catch (err) {
+      console.warn("[engine] report synthesis failed (mission continues):", err);
+      this.publish(state, "report.failed", {
+        agentId: manager.id,
+        reason: err instanceof Error ? err.message : String(err),
+      });
+    }
   }
 
   /** Revoke every delegation (newest first) and fade its agents. */
@@ -470,6 +526,9 @@ export class OrchestrationEngine {
       paymentTxId: tx.id,
     };
     state.capabilities.set(cap.id, acquired);
+    // Retain the purchased payload — it becomes a cited source when the Manager
+    // synthesizes the mission report.
+    state.capabilityData.set(cap.id, receipt.data);
     this.publish(state, "capability.acquired", acquired);
 
     // Account the spend against the buyer's delegated budget.

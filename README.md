@@ -275,9 +275,13 @@ Per the project's discipline, the line is drawn explicitly:
   growth for the analytics), so a paid request returns numbers that change with the
   actual market. If an upstream fails mid-demo, the route serves its last good
   snapshot **explicitly labeled `stale: true`** — never silently fabricated data.
+- **Real (the artifact):** the mission ends with a synthesized **research report** —
+  Venice writes it with the actually-purchased capability payloads injected as
+  sources, and every section cites the capability ids (→ the x402 settle txs) its
+  claims came from. The web renders it beside a **cost & authority ledger** where
+  every delegation and spend links to BaseScan. Under the mock reasoning provider
+  the report content is deterministic and labeled `[MOCK]`.
 - **Mocked (default):** every port runs against a deterministic stub until you set its
   `*_PROVIDER=real`. Mocked transactions render a visible "mocked" badge in the UI.
-  The agents' `report-done` summaries aren't yet surfaced as an artifact (that's the
-  next sprint task).
 
 Anything still mocked is flagged in code and in [`STATUS.md`](./STATUS.md).

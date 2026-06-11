@@ -28,6 +28,8 @@ import type {
   PlanAgentActionsInput,
   PlanOrgInput,
   ReasoningPort,
+  SynthesizeReportInput,
+  SynthesizedReport,
 } from "../../ports/index.js";
 
 /** Raised when an LLM's (schema-constrained) output still fails validation. */
@@ -182,6 +184,46 @@ export const AGENT_ACTIONS_SCHEMA = {
   required: ["actions"],
 } as const;
 
+export const REPORT_SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  properties: {
+    title: {
+      type: "string",
+      description: "Report title — specific to the mission goal, not generic.",
+    },
+    summary: {
+      type: "string",
+      description:
+        "Executive summary: 2–4 sentences with the key findings and numbers.",
+    },
+    sections: {
+      type: "array",
+      description: "2–5 sections. Every numeric claim must come from a source.",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          heading: { type: "string" },
+          body: {
+            type: "string",
+            description:
+              "Prose paragraphs (blank-line separated). Cite concrete numbers from the source data.",
+          },
+          sourceCapabilityIds: {
+            type: "array",
+            description:
+              "The capabilityId of every source whose data backs this section's claims. Use ONLY ids from the provided sources.",
+            items: { type: "string" },
+          },
+        },
+        required: ["heading", "body", "sourceCapabilityIds"],
+      },
+    },
+  },
+  required: ["title", "summary", "sections"],
+} as const;
+
 // ─── Pure mappers: raw model JSON → port types (exported for tests) ───────────
 
 interface RawSpecialist {
@@ -305,6 +347,59 @@ export function mapAgentActions(
   return out.slice(0, doneIdx + 1);
 }
 
+interface RawReportSection {
+  heading: string;
+  body: string;
+  sourceCapabilityIds: string[];
+}
+interface RawReport {
+  title: string;
+  summary: string;
+  sections: RawReportSection[];
+}
+
+/**
+ * Map an LLM's report onto {@link SynthesizedReport}. Citations are validated
+ * against the actual purchased sources: an id the model invented (not among
+ * `knownCapabilityIds`) is dropped, so every rendered citation provably resolves
+ * to a real purchase (and its x402 settle tx).
+ */
+export function mapReport(
+  raw: unknown,
+  knownCapabilityIds: string[],
+): SynthesizedReport {
+  if (!raw || typeof raw !== "object") {
+    throw new ReasoningError("report: expected an object");
+  }
+  const { title, summary, sections } = raw as Partial<RawReport>;
+  if (typeof title !== "string" || title.length === 0) {
+    throw new ReasoningError("report: missing `title`");
+  }
+  if (typeof summary !== "string" || summary.length === 0) {
+    throw new ReasoningError("report: missing `summary`");
+  }
+  if (!Array.isArray(sections) || sections.length === 0) {
+    throw new ReasoningError("report: `sections` must be a non-empty array");
+  }
+  const known = new Set(knownCapabilityIds);
+
+  return {
+    title,
+    summary,
+    sections: sections.map((s) => {
+      if (!s || typeof s.heading !== "string" || typeof s.body !== "string") {
+        throw new ReasoningError("report: section missing heading/body");
+      }
+      const cited = Array.isArray(s.sourceCapabilityIds)
+        ? s.sourceCapabilityIds.filter(
+            (id): id is string => typeof id === "string" && known.has(id),
+          )
+        : [];
+      return { heading: s.heading, body: s.body, sourceCapabilityIds: [...new Set(cited)] };
+    }),
+  };
+}
+
 // ─── The injected LLM seam ────────────────────────────────────────────────────
 
 export interface CompleteArgs {
@@ -327,6 +422,15 @@ const ORG_SYSTEM =
   "decide which 1–3 specialist agents to create, what each is responsible for, and how to split " +
   "the budget among them (as fractions of the mission budget, summing to ≤ 1). Keep the org lean " +
   "and purposeful. Reply only via the provided schema.";
+
+const REPORT_SYSTEM =
+  "You are the Manager Agent in AuthorityOS writing the mission's final research report. " +
+  "You are given the mission goal and the SOURCES: real data payloads the institution purchased " +
+  "(each with a capabilityId). Write a concise, professional report that answers the goal using " +
+  "ONLY the source data — every numeric claim must come from a source, and each section must list " +
+  "the capabilityId of every source it drew from in `sourceCapabilityIds` (only ids that appear in " +
+  "the sources). Do not invent data; if the sources can't support a point, say so. " +
+  "Reply only via the provided schema.";
 
 const ACTIONS_SYSTEM =
   "You are a specialist agent in AuthorityOS deciding your next moves for your subtask. Your options: " +
@@ -384,5 +488,32 @@ export class StructuredReasoningAdapter implements ReasoningPort {
       schemaName: "agent_actions",
     });
     return mapAgentActions(raw, budget, this.capabilitiesBaseUrl);
+  }
+
+  async synthesizeReport({
+    goal,
+    sources,
+  }: SynthesizeReportInput): Promise<SynthesizedReport> {
+    // The purchased payloads ARE the prompt: each source is injected verbatim
+    // (JSON) under its capabilityId so the model can only cite real purchases.
+    const sourcesBlock = sources
+      .map(
+        (s) =>
+          `--- SOURCE capabilityId=${s.capabilityId} ` +
+          `name="${s.name}" purchasedBy="${s.buyerRole}" ---\n` +
+          JSON.stringify(s.data, null, 2),
+      )
+      .join("\n\n");
+
+    const raw = await this.llm.complete({
+      system: REPORT_SYSTEM,
+      user: `Mission goal: ${goal}\n\nSOURCES (purchased data):\n\n${sourcesBlock}\n\nWrite the report.`,
+      schema: REPORT_SCHEMA,
+      schemaName: "mission_report",
+    });
+    return mapReport(
+      raw,
+      sources.map((s) => s.capabilityId),
+    );
   }
 }
