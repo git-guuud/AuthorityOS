@@ -34,6 +34,7 @@ import type {
   TokenAmount,
   Transaction,
 } from "@authorityos/shared";
+import { compactSourceData } from "../adapters/reasoning/core.js";
 import type { MissionState, Store } from "../store.js";
 import type {
   AgentIdentity,
@@ -131,6 +132,29 @@ function requireAddress(agent: Agent): Address {
     throw new Error(`agent ${agent.id} (${agent.role}) has no on-chain address`);
   }
   return agent.address;
+}
+
+/**
+ * The payload a capability contributes to report synthesis. A work product
+ * (bought from a peer agent — `sellerAgentId != null`) re-embeds the specialist's
+ * raw purchases under `purchasedSources`; those very payloads are ALSO present as
+ * their own data sources (the specialist's direct buys). Feeding both double-feeds
+ * the same numbers into the brain. So for a work product we strip the nested copy
+ * and keep only the specialist's findings/narrative — the data arrives once (from
+ * the raw source), and the work product adds interpretation rather than duplicate
+ * figures. Raw purchases pass through unchanged.
+ */
+function reportSourceData(capability: Capability, raw: unknown): unknown {
+  if (
+    capability.sellerAgentId == null ||
+    !raw ||
+    typeof raw !== "object" ||
+    !("purchasedSources" in raw)
+  ) {
+    return raw;
+  }
+  const { purchasedSources: _drop, ...narrative } = raw as Record<string, unknown>;
+  return narrative;
 }
 
 export class OrchestrationEngine {
@@ -335,6 +359,7 @@ export class OrchestrationEngine {
       agentRole: agent.role,
       objective,
       budget: agent.budget,
+      missionGoal: state.mission.goal,
     });
 
     for (const action of actions) {
@@ -423,7 +448,11 @@ export class OrchestrationEngine {
           .map((c) => ({
             capabilityId: c.id,
             name: c.name,
-            data: state.capabilityData.get(c.id) ?? null,
+            // Compact the resold payload (same shrink as report synthesis): raw
+            // CoinGecko bodies are large enough that several would exceed the
+            // marketplace's request-body limit (HTTP 413) — the citable numbers
+            // and provenance survive.
+            data: compactSourceData(state.capabilityData.get(c.id) ?? null),
           })),
       };
 
@@ -567,13 +596,16 @@ export class OrchestrationEngine {
     manager: Agent,
   ): Promise<void> {
     // Sources = every acquired capability whose purchased payload we retained.
+    // Raw external buys contribute their data; peer-bought work products
+    // contribute only the specialist's findings (their embedded raw payloads are
+    // already here as their own sources — see {@link reportSourceData}).
     const sources: ReportSource[] = [...state.capabilities.values()]
       .filter((c) => c.status === "acquired" && state.capabilityData.has(c.id))
       .map((c) => ({
         capabilityId: c.id,
         name: c.name,
         buyerRole: state.agents.get(c.ownerAgentId)?.role ?? "Unknown Agent",
-        data: state.capabilityData.get(c.id),
+        data: reportSourceData(c, state.capabilityData.get(c.id)),
       }));
     if (sources.length === 0) return; // nothing was bought — no report to write
 

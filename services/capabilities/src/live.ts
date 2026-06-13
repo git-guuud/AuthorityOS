@@ -151,6 +151,17 @@ export interface ProxyOptions {
    * `x-cg-pro-api-key` (paid). Default `x-cg-demo-api-key`.
    */
   apiKeyHeader?: string;
+  /**
+   * Retries on a *transient* upstream failure (HTTP 429 rate-limit or 5xx) before
+   * giving up. CoinGecko's keyless free tier 429s under bursty demo traffic, so a
+   * short backoff usually clears it without failing a PAID request. Default 2
+   * (→ 3 attempts). 4xx other than 429 (e.g. 404) is never retried.
+   */
+  maxRetries?: number;
+  /** Backoff base (ms) between retries; doubles each attempt. Default 600. */
+  retryBaseMs?: number;
+  /** Injectable delay for tests (so retries don't actually sleep). */
+  sleepImpl?: (ms: number) => Promise<void>;
 }
 
 /** The envelope a proxied call returns — CoinGecko's body under `data`, wrapped with live provenance. */
@@ -179,6 +190,9 @@ export class CoinGeckoProxy {
   private readonly freshTtlMs: number;
   private readonly apiKey?: string;
   private readonly apiKeyHeader: string;
+  private readonly maxRetries: number;
+  private readonly retryBaseMs: number;
+  private readonly sleep: (ms: number) => Promise<void>;
   private readonly cache = new Map<string, { result: ProxyResult; fetchedAt: number }>();
 
   constructor(options: ProxyOptions = {}) {
@@ -187,17 +201,43 @@ export class CoinGeckoProxy {
     this.freshTtlMs = options.freshTtlMs ?? 60_000;
     this.apiKey = options.apiKey?.trim() || undefined;
     this.apiKeyHeader = options.apiKeyHeader?.trim() || "x-cg-demo-api-key";
+    this.maxRetries = Math.max(0, options.maxRetries ?? 2);
+    this.retryBaseMs = Math.max(0, options.retryBaseMs ?? 600);
+    this.sleep =
+      options.sleepImpl ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
   }
 
   private readonly fetchJson: FetchJson = async (url) => {
     const headers: Record<string, string> = { accept: "application/json" };
     if (this.apiKey) headers[this.apiKeyHeader] = this.apiKey;
-    const res = await this.fetchImpl(url, {
-      signal: AbortSignal.timeout(this.timeoutMs),
-      headers,
-    });
-    if (!res.ok) throw new Error(`${url} → HTTP ${res.status}`);
-    return res.json();
+
+    for (let attempt = 0; ; attempt++) {
+      const res = await this.fetchImpl(url, {
+        signal: AbortSignal.timeout(this.timeoutMs),
+        headers,
+      });
+      if (res.ok) return res.json();
+
+      // Only a rate-limit (429) or server error (5xx) is worth retrying — a 404
+      // or other 4xx will not change, so fail fast (and let the caller's
+      // category-strip / stale-cache fallbacks handle it).
+      const transient = res.status === 429 || res.status >= 500;
+      if (!transient || attempt >= this.maxRetries) {
+        throw new Error(`${url} → HTTP ${res.status}`);
+      }
+
+      // Honor Retry-After when present (seconds), else exponential backoff. Cap
+      // the wait so a paid request can't hang the buyer indefinitely.
+      const retryAfter = Number(res.headers.get("retry-after"));
+      const waitMs =
+        Number.isFinite(retryAfter) && retryAfter > 0
+          ? Math.min(retryAfter * 1_000, 5_000)
+          : this.retryBaseMs * 2 ** attempt;
+      console.warn(
+        `[capabilities] CoinGecko HTTP ${res.status} for ${url} — retry ${attempt + 1}/${this.maxRetries} in ${waitMs}ms`,
+      );
+      await this.sleep(waitMs);
+    }
   };
 
   /**
@@ -230,6 +270,24 @@ export class CoinGeckoProxy {
       this.cache.set(cacheKey, { result, fetchedAt: Date.now() });
       return result;
     } catch (err) {
+      // Defense in depth: a `coins/markets` call only 404s when its `category`
+      // filter is an id CoinGecko doesn't recognize. Rather than fail a PAID
+      // request, strip the category and retry once — the un-filtered top-markets
+      // call is always valid, so the buyer still gets live data.
+      const droppable = /(^|&)category=/.test(query);
+      if (droppable && normalized === "coins/markets") {
+        const stripped = query
+          .split("&")
+          .filter((p) => !p.startsWith("category="))
+          .join("&");
+        if (stripped !== query) {
+          console.warn(
+            `[capabilities] coins/markets category filter failed, retrying without it:`,
+            err instanceof Error ? err.message : err,
+          );
+          return this.fetchDataset(normalized, stripped);
+        }
+      }
       if (cached) {
         console.warn(
           `[capabilities] CoinGecko upstream failed for ${cacheKey}, serving stale cache:`,

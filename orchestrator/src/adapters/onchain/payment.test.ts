@@ -244,6 +244,38 @@ describe("RealPaymentAdapter (x402 buyer — Option A)", () => {
     ).rejects.toThrow(/did not settle/i);
   });
 
+  it("surfaces the facilitator's invalidReason from a re-issued 402 challenge", async () => {
+    // A rejected payment comes back as a fresh 402: body `{}`, and the real
+    // reason base64'd into the PAYMENT-REQUIRED header as `error`. The buyer must
+    // decode it instead of throwing the opaque "HTTP 402 — {}".
+    const reChallenge = () =>
+      new Response(JSON.stringify({}), {
+        status: 402,
+        headers: {
+          "PAYMENT-REQUIRED": b64({
+            x402Version: 2,
+            error: "insufficient_funds",
+            accepts: [],
+          }),
+          "content-type": "application/json",
+        },
+      });
+    const { impl } = sellerFetch(reChallenge);
+    const adapter = new RealPaymentAdapter(fakeRedemptions(), {
+      network: NETWORK,
+      fetchImpl: impl,
+    });
+    await expect(
+      adapter.purchaseCapability({
+        missionId: "m1",
+        buyerAddress: "0x9999999999999999999999999999999999999999",
+        name: "x",
+        endpoint: ENDPOINT,
+        maxPrice: "500000",
+      }),
+    ).rejects.toThrow(/failed HTTP 402 — insufficient_funds/i);
+  });
+
   it("omits the explorer link when no base URL is configured", async () => {
     const { impl } = sellerFetch(() => paidResponse());
     const adapter = new RealPaymentAdapter(fakeRedemptions(), {

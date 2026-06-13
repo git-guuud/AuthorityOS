@@ -61,6 +61,12 @@ export interface PlanAgentActionsInput {
   agentRole: string;
   objective: string;
   budget: Budget;
+  /**
+   * The overall mission goal, so the agent buys data SPECIFIC to the mission's
+   * theme (e.g. an AI-category market pull for an "AI x crypto" mission) rather
+   * than generic top markets. Optional for back-compat with callers/mocks.
+   */
+  missionGoal?: string;
 }
 
 /**

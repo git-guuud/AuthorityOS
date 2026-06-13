@@ -6,16 +6,97 @@
   color-scheme: dark;
 }
 
+* {
+  box-sizing: border-box;
+}
+
 html,
 body {
+  margin: 0;
   height: 100%;
+  /* The deep authority canvas — layered accent glows over near-black. */
+  background:
+    radial-gradient(900px 520px at 16% -8%, rgba(155, 140, 255, 0.16), transparent 60%),
+    radial-gradient(820px 520px at 92% 4%, rgba(52, 210, 232, 0.12), transparent 58%),
+    radial-gradient(760px 600px at 70% 116%, rgba(52, 230, 160, 0.07), transparent 60%),
+    #070a14;
+  overflow: hidden;
+  font-family: var(--font-grotesk), system-ui, sans-serif;
+  color: #e8ecf6;
+  -webkit-font-smoothing: antialiased;
 }
 
-body {
-  @apply bg-canvas text-slate-200 antialiased;
+::selection {
+  background: rgba(155, 140, 255, 0.3);
 }
 
-/* React Flow lives on a dark canvas; tone down its default light chrome. */
-.react-flow__attribution {
-  @apply !bg-transparent !text-slate-600;
+textarea,
+input,
+button {
+  font-family: inherit;
+}
+
+/* Slim, themed scrollbars on scrollable regions (the `.scroll` opt-in). */
+textarea::-webkit-scrollbar,
+.scroll::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+textarea::-webkit-scrollbar-thumb,
+.scroll::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.12);
+  border-radius: 8px;
+}
+.scroll {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.12) transparent;
+}
+
+/* ── Animations the design relies on ── */
+@keyframes statusPulse {
+  0%,
+  100% {
+    box-shadow: 0 0 0 0 rgba(52, 230, 160, 0.55);
+  }
+  70% {
+    box-shadow: 0 0 0 7px rgba(52, 230, 160, 0);
+  }
+}
+@keyframes dashflow {
+  to {
+    stroke-dashoffset: -28;
+  }
+}
+@keyframes blockflash {
+  0%,
+  100% {
+    opacity: 0.35;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+@keyframes caretblink {
+  0%,
+  100% {
+    opacity: 0;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+@keyframes shimmer {
+  to {
+    background-position: 200% 0;
+  }
+}
+@keyframes toastin {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
 }

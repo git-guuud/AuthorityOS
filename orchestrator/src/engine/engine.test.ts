@@ -580,23 +580,21 @@ describe("OrchestrationEngine (mock ports)", () => {
       (c) => c.sellerAgentId === research.id,
     )!;
 
-    // The Manager's purchased copy of the Research Agent's work product reached
-    // synthesis as a source, containing the findings AND the resold external
-    // payload with its original capability id (provenance survives resale).
+    // The Manager's purchased work product reaches synthesis as a NARRATIVE
+    // source: the seller's findings, but NOT the re-embedded raw payload — that
+    // would double-feed the same data. The nested `purchasedSources` is stripped.
     const source = seen!.sources.find((s) => s.capabilityId === researchProduct.id)!;
     expect(source.buyerRole).toBe("Manager Agent");
-    const data = source.data as {
-      seller: string;
-      findings: string;
-      purchasedSources: Array<{ capabilityId: string; name: string; data: unknown }>;
-    };
+    const data = source.data as Record<string, unknown>;
     expect(data.seller).toBe("Research Agent");
     expect(data.findings).toContain("Research complete");
-    expect(data.purchasedSources).toHaveLength(1);
-    expect(data.purchasedSources[0]!.capabilityId).toBe(research.capabilityIds[0]);
-    expect(data.purchasedSources[0]!.data).toMatchObject({
-      capability: "CoinGecko — top gaming tokens",
-    });
+    expect(data).not.toHaveProperty("purchasedSources");
+
+    // The raw external payload is still present exactly once — as the Research
+    // Agent's own direct-purchase source (where the data, and its citation, live).
+    const rawSource = seen!.sources.find((s) => s.capabilityId === research.capabilityIds[0])!;
+    expect(rawSource.buyerRole).toBe("Research Agent");
+    expect(rawSource.data).toMatchObject({ capability: "CoinGecko — top gaming tokens" });
   });
 
   it("trade phase: a specialist fired mid-mission is skipped — no pay for revoked authority", async () => {

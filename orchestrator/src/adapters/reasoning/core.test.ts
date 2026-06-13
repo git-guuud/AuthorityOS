@@ -3,6 +3,7 @@ import type { Budget } from "@authorityos/shared";
 import {
   ReasoningError,
   StructuredReasoningAdapter,
+  compactSourceData,
   mapAgentActions,
   mapOrgPlan,
   mapReport,
@@ -93,11 +94,11 @@ describe("mapAgentActions", () => {
   const agentBudget = budget("20000000"); // 20 USDC
   const SELLER = "http://seller.test"; // injected so endpoints are deterministic
 
-  it("computes price/sub-budget from shares and points the endpoint at the real CoinGecko proxy", () => {
+  it("prices a buy at the seller's flat fee and a sub-budget from shares; endpoint hits the real proxy", () => {
     const actions = mapAgentActions(
       {
         actions: [
-          { type: "buy-capability", name: "Top markets", dataset: "coins-markets", priceShare: 0.15 },
+          { type: "buy-capability", name: "Top markets", dataset: "coins-markets" },
           {
             type: "spawn-subagent",
             role: "Trend Specialist",
@@ -118,7 +119,8 @@ describe("mapAgentActions", () => {
         // A real, allowlisted proxy route — what the x402 buyer will GET.
         endpoint:
           "http://seller.test/coingecko/coins/markets?vs_currency=usd&order=market_cap_desc&per_page=10&page=1&price_change_percentage=24h,7d",
-        price: "3000000", // 15% of 20 USDC
+        // The seller's flat metered fee ($0.05 USDC = 50000 base units), not a share.
+        price: "50000",
       },
       {
         type: "spawn-subagent",
@@ -157,6 +159,120 @@ describe("mapAgentActions", () => {
     const actions = mapAgentActions(
       // coin-detail needs a coinId; without one the buyer still lands on a real route.
       { actions: [{ type: "buy-capability", name: "X", dataset: "coin-detail", priceShare: 0.1 }] },
+      agentBudget,
+      SELLER,
+    );
+    expect(actions[0]).toMatchObject({
+      type: "buy-capability",
+      endpoint:
+        "http://seller.test/coingecko/coins/markets?vs_currency=usd&order=market_cap_desc&per_page=10&page=1&price_change_percentage=24h,7d",
+    });
+  });
+
+  it("drops a hallucinated coin id and falls back to top markets (no post-payment 404)", () => {
+    const actions = mapAgentActions(
+      {
+        actions: [
+          // The model invented a slug that doesn't exist on CoinGecko.
+          {
+            type: "buy-capability",
+            name: "AI coin detail",
+            dataset: "coin-detail",
+            query: { coinId: "ai-crypto-2026" },
+            priceShare: 0.1,
+          },
+        ],
+      },
+      agentBudget,
+      SELLER,
+    );
+    expect(actions[0]).toMatchObject({
+      type: "buy-capability",
+      endpoint:
+        "http://seller.test/coingecko/coins/markets?vs_currency=usd&order=market_cap_desc&per_page=10&page=1&price_change_percentage=24h,7d",
+    });
+  });
+
+  it("keeps only known coin ids for simple-price, dropping invented ones", () => {
+    const actions = mapAgentActions(
+      {
+        actions: [
+          {
+            type: "buy-capability",
+            name: "Prices",
+            dataset: "simple-price",
+            query: { coinIds: "bitcoin, made-up-coin, litecoin" },
+            priceShare: 0.1,
+          },
+        ],
+      },
+      agentBudget,
+      SELLER,
+    );
+    expect(actions[0]).toMatchObject({
+      type: "buy-capability",
+      endpoint:
+        "http://seller.test/coingecko/simple/price?ids=bitcoin,litecoin&vs_currencies=usd&include_24hr_change=true&include_market_cap=true",
+    });
+  });
+
+  it("falls back to top markets when every simple-price id is invented", () => {
+    const actions = mapAgentActions(
+      {
+        actions: [
+          {
+            type: "buy-capability",
+            name: "Prices",
+            dataset: "simple-price",
+            query: { coinIds: "ai-crypto-2026, foo-bar-token" },
+            priceShare: 0.1,
+          },
+        ],
+      },
+      agentBudget,
+      SELLER,
+    );
+    expect(actions[0]).toMatchObject({
+      type: "buy-capability",
+      endpoint:
+        "http://seller.test/coingecko/coins/markets?vs_currency=usd&order=market_cap_desc&per_page=10&page=1&price_change_percentage=24h,7d",
+    });
+  });
+
+  it("maps a short category term to the real CoinGecko category id", () => {
+    const actions = mapAgentActions(
+      {
+        actions: [
+          {
+            type: "buy-capability",
+            name: "AI tokens",
+            dataset: "coins-markets",
+            query: { category: "ai" },
+          },
+        ],
+      },
+      agentBudget,
+      SELLER,
+    );
+    expect(actions[0]).toMatchObject({
+      type: "buy-capability",
+      endpoint:
+        "http://seller.test/coingecko/coins/markets?vs_currency=usd&order=market_cap_desc&per_page=10&page=1&price_change_percentage=24h,7d&category=artificial-intelligence",
+    });
+  });
+
+  it("drops an unknown category so the buyer lands on valid top markets (no 404)", () => {
+    const actions = mapAgentActions(
+      {
+        actions: [
+          {
+            type: "buy-capability",
+            name: "Mystery sector",
+            dataset: "coins-markets",
+            query: { category: "totally-made-up-sector" },
+          },
+        ],
+      },
       agentBudget,
       SELLER,
     );
@@ -246,6 +362,57 @@ describe("mapReport", () => {
   });
 });
 
+describe("compactSourceData (fit CoinGecko payloads into the model's context)", () => {
+  it("drops bulky non-numeric fields a market report never cites", () => {
+    const out = compactSourceData({
+      id: "bitcoin",
+      market_data: { current_price: { usd: 62572 } },
+      description: { en: "x".repeat(5000) },
+      image: { thumb: "http://…", large: "http://…" },
+      tickers: [{ market: "binance" }],
+      links: { homepage: ["http://…"] },
+    }) as Record<string, unknown>;
+    expect(out).toHaveProperty("id", "bitcoin");
+    expect(out).toHaveProperty("market_data");
+    expect(out).not.toHaveProperty("description");
+    expect(out).not.toHaveProperty("image");
+    expect(out).not.toHaveProperty("tickers");
+    expect(out).not.toHaveProperty("links");
+  });
+
+  it("reduces per-currency number maps to a few quote currencies", () => {
+    const priced = {
+      usd: 62572,
+      eur: 57000,
+      btc: 1,
+      eth: 18.2,
+      jpy: 9_000_000,
+      gbp: 49000,
+      sats: 1e8,
+    };
+    const out = compactSourceData({ current_price: priced }) as {
+      current_price: Record<string, unknown>;
+    };
+    expect(Object.keys(out.current_price).sort()).toEqual(["btc", "eth", "usd"]);
+  });
+
+  it("downsamples a [timestamp, value] chart series", () => {
+    const prices = Array.from({ length: 720 }, (_, i) => [i, i * 10]);
+    const out = compactSourceData({ prices }) as { prices: unknown[] };
+    expect(out.prices.length).toBe(24);
+    // endpoints preserved (first + last real points kept)
+    expect(out.prices[0]).toEqual([0, 0]);
+    expect(out.prices.at(-1)).toEqual([719, 7190]);
+  });
+
+  it("caps long arrays and marks the omission", () => {
+    const coins = Array.from({ length: 100 }, (_, i) => ({ id: `c${i}` }));
+    const out = compactSourceData(coins) as unknown[];
+    expect(out.length).toBe(26); // 25 kept + 1 omission marker
+    expect(out.at(-1)).toBe("…(+75 more omitted)");
+  });
+});
+
 describe("StructuredReasoningAdapter (fake LLM — no network)", () => {
   /** Canned StructuredLLM that returns per-schema fixtures and records calls. */
   function fakeLLM(bySchema: Record<string, unknown>): {
@@ -310,10 +477,30 @@ describe("StructuredReasoningAdapter (fake LLM — no network)", () => {
         name: "Trending",
         // Resolved to the chosen dataset's real, allowlisted proxy route.
         endpoint: "http://seller.test/coingecko/search/trending",
-        price: "5000000", // 25% of 20 USDC
+        price: "50000", // the seller's flat metered fee
       },
       { type: "report-done", summary: "ok" },
     ]);
+  });
+
+  it("hands the overall mission goal to the agent so it buys mission-specific data", async () => {
+    const { llm, calls } = fakeLLM({
+      agent_actions: { actions: [{ type: "report-done", summary: "ok" }] },
+    });
+    const adapter = new StructuredReasoningAdapter(llm);
+
+    await adapter.planAgentActions({
+      agentRole: "AI Crypto Market Analyst",
+      objective: "analyze AI tokens",
+      budget: budget("20000000"),
+      missionGoal: "Research the 2026 AI x crypto market and draft a launch brief",
+    });
+
+    const prompt = calls[0]!.user;
+    expect(prompt).toContain("Research the 2026 AI x crypto market");
+    expect(prompt).toContain("AI Crypto Market Analyst");
+    // It is steered away from generic top markets.
+    expect(prompt).toMatch(/not generic top markets/i);
   });
 
   it("propagates a ReasoningError when the model output is malformed", async () => {
@@ -364,5 +551,72 @@ describe("StructuredReasoningAdapter (fake LLM — no network)", () => {
     // Citations validated against the real sources (invented id dropped).
     expect(report.title).toBe("Findings");
     expect(report.sections[0]!.sourceCapabilityIds).toEqual(["cap_7"]);
+  });
+
+  it("dedups identical source payloads so duplicates don't crowd the prompt or citations", async () => {
+    const { llm, calls } = fakeLLM({
+      mission_report: {
+        title: "T",
+        summary: "s",
+        sections: [{ heading: "h", body: "b", sourceCapabilityIds: ["cap_a", "cap_dupe"] }],
+      },
+    });
+    const adapter = new StructuredReasoningAdapter(llm);
+
+    // Three agents pulled the SAME cached dataset (byte-identical), plus one distinct.
+    const aiMarkets = { coins: [{ id: "bittensor", market_cap: 2_050_951_668 }] };
+    const report = await adapter.synthesizeReport({
+      goal: "AI x crypto",
+      sources: [
+        { capabilityId: "cap_a", name: "AI markets", buyerRole: "Analyst", data: aiMarkets },
+        { capabilityId: "cap_dupe", name: "AI markets", buyerRole: "Researcher", data: aiMarkets },
+        { capabilityId: "cap_b", name: "Trending", buyerRole: "Writer", data: { trending: ["x"] } },
+      ],
+    });
+
+    const prompt = calls[0]!.user;
+    // The duplicate payload appears once, under the FIRST source's id.
+    expect(prompt).toContain("capabilityId=cap_a");
+    expect(prompt).not.toContain("capabilityId=cap_dupe");
+    expect(prompt).toContain("capabilityId=cap_b");
+    // A citation to the dropped duplicate id is therefore not a known source.
+    expect(report.sections[0]!.sourceCapabilityIds).toEqual(["cap_a"]);
+  });
+
+  it("compacts oversized payloads so the report prompt fits the context window", async () => {
+    const { llm, calls } = fakeLLM({
+      mission_report: {
+        title: "Findings",
+        summary: "ok",
+        sections: [{ heading: "h", body: "b", sourceCapabilityIds: ["cap_big"] }],
+      },
+    });
+    const adapter = new StructuredReasoningAdapter(llm);
+
+    // A realistically huge CoinGecko detail payload: long description + a big
+    // chart series. Verbatim this would be hundreds of KB.
+    await adapter.synthesizeReport({
+      goal: "Assess BTC",
+      sources: [
+        {
+          capabilityId: "cap_big",
+          name: "BTC detail",
+          buyerRole: "Research Agent",
+          data: {
+            id: "bitcoin",
+            description: { en: "lorem ".repeat(20_000) },
+            market_data: { current_price: { usd: 62572 } },
+            prices: Array.from({ length: 4_000 }, (_, i) => [i, i]),
+          },
+        },
+      ],
+    });
+
+    const prompt = calls[0]!.user;
+    // The whole prompt comfortably fits Venice's 131k-token window (~4 chars/token).
+    expect(prompt.length).toBeLessThan(120_000);
+    // The citable number survived; the bulky description did not.
+    expect(prompt).toContain('"usd": 62572');
+    expect(prompt).not.toContain("lorem lorem");
   });
 });

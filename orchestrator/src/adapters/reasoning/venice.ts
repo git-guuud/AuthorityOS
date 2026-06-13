@@ -54,10 +54,20 @@ export class VeniceLLM implements StructuredLLM {
     if (!apiKey) throw new ReasoningError("VENICE_API_KEY is not set");
     if (!model) throw new ReasoningError("VENICE_MODEL is not set");
 
+    // Some Venice-routed models (notably Qwen, the "Algo" backend) silently fall
+    // back to `response_format: json_object` and then HTTP 400 unless the literal
+    // word "json" appears somewhere in the messages. Our schema-constrained
+    // prompts don't naturally contain it, so guarantee it — without disturbing a
+    // prompt that already mentions JSON.
+    const mentionsJson = /json/i.test(args.system) || /json/i.test(args.user);
+    const systemContent = mentionsJson
+      ? args.system
+      : `${args.system}\n\nReturn ONLY a single JSON object that conforms to the provided schema.`;
+
     const body = JSON.stringify({
       model,
       messages: [
-        { role: "system", content: args.system },
+        { role: "system", content: systemContent },
         { role: "user", content: args.user },
       ],
       temperature: 0.2,

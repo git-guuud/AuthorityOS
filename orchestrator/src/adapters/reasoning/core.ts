@@ -74,6 +74,25 @@ export function defaultCapabilitiesBaseUrl(): string {
 const COINGECKO_PROXY_BASE = "/coingecko";
 
 /**
+ * The seller's flat per-call price for the CoinGecko proxy, in token base units.
+ * Mirrors services/capabilities `PROXY_PRICE_USD` ($0.05), settled in USDC (6dp)
+ * → 50000.
+ *
+ * The proxy is a METERED service: every allowlisted call costs the same posted
+ * fee regardless of dataset, so the brain neither negotiates nor guesses a price
+ * — the agent simply pays the fee, bounded on-chain by its delegated budget cap.
+ * We carry this KNOWN fee on each buy action so the buyer's price ceiling equals
+ * the real charge (never below it — a model-guessed fraction could fall under the
+ * flat fee and wrongly reject a payable call) and the engine accounts it exactly.
+ * Override with `CAPABILITIES_CALL_PRICE` (base units) if the seller's price or
+ * asset decimals change.
+ */
+export function coingeckoCallPrice(): TokenAmount {
+  const override = process.env.CAPABILITIES_CALL_PRICE?.trim();
+  return override && /^\d+$/.test(override) ? override : "50000";
+}
+
+/**
  * The CoinGecko datasets the brain may buy through the seller's proxy. The seller
  * is a metered x402 proxy in front of CoinGecko's API (services/capabilities), so
  * the buyer doesn't pick from a fixed menu of reports — it picks the dataset that
@@ -93,15 +112,147 @@ export const COINGECKO_DATASETS = [
 ] as const;
 export type CoinGeckoDatasetId = (typeof COINGECKO_DATASETS)[number];
 
+/**
+ * The CoinGecko coin-id slugs the brain is allowed to ask for by name. These are
+ * stable, well-known CoinGecko ids (top assets by market cap) — NOT free text.
+ *
+ * Why a fixed set: the coin-id datasets (`coin-detail`, `market-chart`,
+ * `simple-price`) embed the id directly in the upstream path (`coins/<id>`). A
+ * made-up slug like `ai-crypto-2026` is allowlisted by *shape* yet 404s at
+ * CoinGecko — and because the x402 settle already happened, that 404 lands on a
+ * PAID request. Constraining the model to real ids (schema enum) and re-checking
+ * here (defense in depth) keeps the invariant that a paid call never 404s:
+ * {@link buildCoingeckoPath} drops any unknown id and falls back to `coins/markets`,
+ * which is always valid. Coins outside this set are still reachable indirectly via
+ * the no-id datasets (coins-markets/categories/trending/global).
+ */
+export const KNOWN_COIN_IDS = [
+  "bitcoin",
+  "ethereum",
+  "tether",
+  "binancecoin",
+  "solana",
+  "usd-coin",
+  "ripple",
+  "cardano",
+  "avalanche-2",
+  "dogecoin",
+  "tron",
+  "chainlink",
+  "polkadot",
+  "matic-network",
+  "wrapped-bitcoin",
+  "shiba-inu",
+  "litecoin",
+  "dai",
+  "bitcoin-cash",
+  "uniswap",
+  "stellar",
+  "monero",
+  "ethereum-classic",
+  "cosmos",
+  "hedera-hashgraph",
+  "filecoin",
+  "internet-computer",
+  "aptos",
+  "near",
+  "arbitrum",
+  "optimism",
+  "vechain",
+  "maker",
+  "the-graph",
+  "aave",
+  "injective-protocol",
+  "render-token",
+  "sui",
+  "pepe",
+  "tezos",
+  "algorand",
+  "sei-network",
+  "immutable-x",
+  "lido-dao",
+  "crypto-com-chain",
+  "leo-token",
+  "fantom",
+  "kaspa",
+  "mantle",
+  "blockstack",
+  "bittensor",
+  "worldcoin-wld",
+  "fetch-ai",
+  "akash-network",
+] as const;
+const KNOWN_COIN_ID_SET: ReadonlySet<string> = new Set(KNOWN_COIN_IDS);
+
+/**
+ * Real CoinGecko *category ids* the `coins-markets` filter accepts. Like coin ids,
+ * the category id is embedded in the upstream request (`&category=<id>`), and an
+ * unrecognized one 404s — e.g. `category=ai` (CoinGecko's id is
+ * `artificial-intelligence`). The brain tends to emit the short, human term, so we
+ * resolve through {@link CATEGORY_ALIASES} and require the result to be in this
+ * set; anything we can't resolve is dropped (plain top markets, never a 404).
+ */
+const KNOWN_CATEGORY_IDS = [
+  "artificial-intelligence",
+  "ai-agents",
+  "gaming",
+  "meme-token",
+  "real-world-assets-rwa",
+  "decentralized-finance-defi",
+  "layer-1",
+  "layer-2",
+  "non-fungible-tokens-nft",
+  "stablecoins",
+  "smart-contract-platform",
+  "decentralized-exchange",
+  "privacy-coins",
+  "oracle",
+  "metaverse",
+  "liquid-staking-tokens",
+] as const;
+const KNOWN_CATEGORY_SET: ReadonlySet<string> = new Set(KNOWN_CATEGORY_IDS);
+
+/** Common short terms the model uses → the real CoinGecko category id. */
+const CATEGORY_ALIASES: Readonly<Record<string, string>> = {
+  ai: "artificial-intelligence",
+  "ai-agent": "ai-agents",
+  agents: "ai-agents",
+  defi: "decentralized-finance-defi",
+  nft: "non-fungible-tokens-nft",
+  nfts: "non-fungible-tokens-nft",
+  rwa: "real-world-assets-rwa",
+  "real-world-assets": "real-world-assets-rwa",
+  meme: "meme-token",
+  memes: "meme-token",
+  memecoin: "meme-token",
+  memecoins: "meme-token",
+  "meme-coin": "meme-token",
+  "meme-coins": "meme-token",
+  "meme-tokens": "meme-token",
+  gamefi: "gaming",
+  "play-to-earn": "gaming",
+  p2e: "gaming",
+  dex: "decentralized-exchange",
+  l1: "layer-1",
+  layer1: "layer-1",
+  l2: "layer-2",
+  layer2: "layer-2",
+  stablecoin: "stablecoins",
+  privacy: "privacy-coins",
+  oracles: "oracle",
+  "liquid-staking": "liquid-staking-tokens",
+};
+
 /** One line of guidance per dataset, surfaced to the model inside the action schema. */
 const DATASET_GUIDE: Record<CoinGeckoDatasetId, string> = {
   "coins-markets":
-    "top coins by market cap with price/volume/24h+7d change — optional query.category, query.vsCurrency, query.perPage",
+    "coins by market cap with price/volume/24h+7d change — set query.category to focus a SECTOR (e.g. artificial-intelligence, ai-agents, gaming, decentralized-finance-defi, real-world-assets-rwa, meme-token); also optional query.vsCurrency, query.perPage",
   "simple-price":
-    "spot price + 24h change for specific coins — REQUIRES query.coinIds (comma-separated, e.g. 'bitcoin,ethereum')",
-  "coin-detail": "full profile + market data for ONE coin — REQUIRES query.coinId (e.g. 'bitcoin')",
+    "spot price + 24h change for specific coins — REQUIRES query.coinIds (comma-separated REAL slugs, e.g. 'bitcoin,ethereum')",
+  "coin-detail":
+    "full profile + market data for ONE coin — REQUIRES query.coinId, a real well-known slug (e.g. 'bitcoin'); for a coin you're unsure of, use coins-markets instead",
   "market-chart":
-    "historical price/volume series for ONE coin — REQUIRES query.coinId, optional query.days (1–365 or 'max')",
+    "historical price/volume series for ONE coin — REQUIRES query.coinId (a real slug), optional query.days (1–365 or 'max')",
   trending: "the coins trending on CoinGecko right now — no query",
   categories: "market data grouped by category (gaming, AI, RWA, …) — no query",
   global: "global crypto market: total market cap, volume, BTC dominance, DeFi share — no query",
@@ -119,18 +270,24 @@ export interface DatasetQuery {
 
 const lower = (s: unknown): string => (typeof s === "string" ? s.toLowerCase().trim() : "");
 
-/** A single CoinGecko coin-id slug (lowercase letters, digits, hyphens) or undefined. */
+/**
+ * Resolve one model-supplied coin id to a KNOWN, real CoinGecko slug, or
+ * `undefined`. Charset-sanitizes first, then requires membership in
+ * {@link KNOWN_COIN_ID_SET} — an invented slug (e.g. `ai-crypto-2026`) resolves
+ * to `undefined` so the caller falls back to a route that can't 404.
+ */
 function sanitizeId(s: unknown): string | undefined {
   const v = lower(s).replace(/[^a-z0-9-]/g, "");
-  return v.length ? v : undefined;
+  return v.length && KNOWN_COIN_ID_SET.has(v) ? v : undefined;
 }
-/** Comma-separated coin ids (for simple-price) or undefined. */
+/** Comma-separated KNOWN coin ids (for simple-price); unknown ids are dropped. */
 function sanitizeIds(s: unknown): string | undefined {
-  const v = lower(s)
+  const ids = lower(s)
     .replace(/[^a-z0-9,-]/g, "")
-    .replace(/,+/g, ",")
-    .replace(/^,|,$/g, "");
-  return v.length ? v : undefined;
+    .split(",")
+    .map((id) => id.trim())
+    .filter((id) => id.length > 0 && KNOWN_COIN_ID_SET.has(id));
+  return ids.length ? [...new Set(ids)].join(",") : undefined;
 }
 function sanitizeVs(s: unknown): string {
   const v = lower(s).replace(/[^a-z]/g, "");
@@ -149,12 +306,21 @@ function sanitizeDays(s: unknown): string {
   const n = Number.parseInt(v, 10);
   return Number.isFinite(n) && n > 0 ? String(Math.min(365, n)) : "30";
 }
+/**
+ * Resolve a model-supplied category term to a REAL CoinGecko category id, or
+ * `undefined`. Normalizes to a slug, accepts it directly if it's already a known
+ * id, otherwise maps common short terms via {@link CATEGORY_ALIASES}. An
+ * unrecognized term yields `undefined` so the caller drops the filter (valid top
+ * markets) rather than emitting a 404-bound `&category=<bogus>`.
+ */
 function sanitizeCategory(s: unknown): string | undefined {
   const v = lower(s)
     .replace(/[^a-z0-9-]/g, "-")
     .replace(/-+/g, "-")
     .replace(/^-|-$/g, "");
-  return v.length ? v : undefined;
+  if (!v.length) return undefined;
+  if (KNOWN_CATEGORY_SET.has(v)) return v;
+  return CATEGORY_ALIASES[v];
 }
 
 /**
@@ -288,26 +454,31 @@ export const AGENT_ACTIONS_SCHEMA = {
                 description:
                   "Optional parameters for the dataset (see the dataset descriptions for which apply).",
                 properties: {
-                  coinId: { type: "string", description: "A single CoinGecko coin id, e.g. 'bitcoin'." },
+                  coinId: {
+                    type: "string",
+                    enum: [...KNOWN_COIN_IDS],
+                    description:
+                      "A single CoinGecko coin id for coin-detail/market-chart — MUST be one of the listed ids (real CoinGecko slugs). For a coin not listed, use coins-markets/categories instead.",
+                  },
                   coinIds: {
                     type: "string",
-                    description: "Comma-separated coin ids for simple-price, e.g. 'bitcoin,ethereum'.",
+                    description:
+                      "Comma-separated CoinGecko coin ids for simple-price, e.g. 'bitcoin,ethereum'. Use only real, well-known slugs; unknown ids are ignored.",
                   },
                   vsCurrency: { type: "string", description: "Quote currency, default 'usd'." },
                   perPage: { type: "number", description: "How many coins for coins-markets (1–50)." },
                   days: { type: "string", description: "Look-back window for market-chart (1–365 or 'max')." },
                   category: {
                     type: "string",
-                    description: "Category filter for coins-markets, e.g. 'gaming'.",
+                    description:
+                      "Category filter for coins-markets. Use a known CoinGecko theme: " +
+                      KNOWN_CATEGORY_IDS.join(", ") +
+                      " (short terms like 'ai', 'defi', 'nft', 'rwa', 'meme' are mapped). An unknown category is ignored.",
                   },
                 },
               },
-              priceShare: {
-                type: "number",
-                description: "Fraction (0–1) of this agent's budget to spend on it.",
-              },
             },
-            required: ["type", "name", "dataset", "priceShare"],
+            required: ["type", "name", "dataset"],
           },
           {
             type: "object",
@@ -350,11 +521,12 @@ export const REPORT_SCHEMA = {
     summary: {
       type: "string",
       description:
-        "Executive summary: 2–4 sentences with the key findings and numbers.",
+        "Executive summary: 2–4 sentences leading with the key findings and concrete numbers (named tokens/entities with their figures).",
     },
     sections: {
       type: "array",
-      description: "2–5 sections. Every numeric claim must come from a source.",
+      description:
+        "2–4 focused sections, each grounded in concrete numbers from the sources. Omit any section you cannot back with source data — no speculative or boilerplate filler.",
       items: {
         type: "object",
         additionalProperties: false,
@@ -363,12 +535,12 @@ export const REPORT_SCHEMA = {
           body: {
             type: "string",
             description:
-              "Prose paragraphs (blank-line separated). Cite concrete numbers from the source data.",
+              "Prose paragraphs (blank-line separated) naming specific tokens/entities and their actual figures from the sources. Format readably ($5.7B, 117.3%). No claim without a number behind it.",
           },
           sourceCapabilityIds: {
             type: "array",
             description:
-              "The capabilityId of every source whose data backs this section's claims. Use ONLY ids from the provided sources.",
+              "ONLY the capabilityIds whose numbers actually appear in THIS section (ids from the provided sources only) — not every source.",
             items: { type: "string" },
           },
         },
@@ -444,6 +616,7 @@ export function mapAgentActions(
   raw: unknown,
   budget: RawAgentBudget,
   capabilitiesBaseUrl: string = defaultCapabilitiesBaseUrl(),
+  callPrice: TokenAmount = coingeckoCallPrice(),
 ): AgentAction[] {
   if (!raw || typeof raw !== "object") {
     throw new ReasoningError("agent actions: expected an object");
@@ -470,11 +643,15 @@ export function mapAgentActions(
           action.query && typeof action.query === "object"
             ? (action.query as DatasetQuery)
             : {};
+        // The proxy is a flat-fee metered service — the price is the seller's
+        // posted fee, NOT a model-chosen share (a fraction could fall below the
+        // fee and wrongly reject a payable call). The agent's real bound is its
+        // delegated budget cap, enforced on-chain and by the engine pre-flight.
         out.push({
           type: "buy-capability",
           name: action.name,
           endpoint: coingeckoEndpoint(capabilitiesBaseUrl, dataset, query),
-          price: applyShare(budget.allocated, clampShare(action.priceShare)),
+          price: callPrice,
         });
         break;
       }
@@ -563,6 +740,109 @@ export function mapReport(
   };
 }
 
+// ─── Source compaction for the report prompt ─────────────────────────────────
+//
+// CoinGecko payloads are large: a full `coins/{id}` profile carries multi-language
+// descriptions, link/image blobs, exchange tickers, and per-currency price maps
+// (~60 currencies); `market_chart` returns hundreds of [timestamp, value] points.
+// Injecting several of these verbatim blows past the model's context window
+// (Venice: 131k tokens). We compact each payload to the fields a market report
+// actually cites — numbers — while keeping it REAL (no fabricated data): bulky
+// non-numeric fields are dropped, per-currency maps reduced to a few quote
+// currencies, long arrays capped, and chart series downsampled. A hard total
+// char budget is the final backstop so the prompt always fits.
+
+/** Bulky / non-numeric CoinGecko fields a market report never cites. */
+const DROP_SOURCE_KEYS: ReadonlySet<string> = new Set([
+  "image",
+  "thumb",
+  "small",
+  "large",
+  "sparkline_in_7d",
+  "sparkline",
+  "localization",
+  "description",
+  "tickers",
+  "status_updates",
+  "links",
+  "community_data",
+  "developer_data",
+  "ico_data",
+  "public_notice",
+  "additional_notices",
+  "detail_platforms",
+  "platforms",
+  "roi",
+]);
+
+/** Quote currencies kept when a per-currency number map is reduced. */
+const KEEP_CURRENCIES: ReadonlySet<string> = new Set(["usd", "btc", "eth"]);
+
+const MAX_SOURCE_ARRAY = 25;
+const MAX_CHART_POINTS = 24;
+const MAX_SOURCE_STRING = 280;
+/** Total budget (chars) for ALL compacted sources in one report prompt (~20k tokens). */
+const MAX_TOTAL_SOURCE_CHARS = 80_000;
+
+/** A `{ usd: …, eur: …, btc: …, … }`-style map of many numeric quote entries. */
+function looksLikeCurrencyMap(o: Record<string, unknown>): boolean {
+  const keys = Object.keys(o);
+  return (
+    keys.length > KEEP_CURRENCIES.size &&
+    keys.every((k) => /^[a-z]{2,6}$/.test(k)) &&
+    keys.some((k) => typeof o[k] === "number")
+  );
+}
+
+/** A series of `[timestamp, value]` pairs (e.g. market_chart prices/volumes). */
+function isNumberPairArray(a: unknown[]): boolean {
+  return (
+    a.length > 0 &&
+    a.every((p) => Array.isArray(p) && p.length === 2 && typeof p[0] === "number")
+  );
+}
+
+/**
+ * Recursively shrink a CoinGecko payload to the citable essentials. Pure and
+ * shape-agnostic: drops {@link DROP_SOURCE_KEYS}, reduces per-currency maps to
+ * {@link KEEP_CURRENCIES}, caps arrays at {@link MAX_SOURCE_ARRAY}, downsamples
+ * `[ts, value]` series to {@link MAX_CHART_POINTS}, and trims long strings.
+ * Exported for tests.
+ */
+export function compactSourceData(value: unknown): unknown {
+  if (typeof value === "string") {
+    return value.length > MAX_SOURCE_STRING ? `${value.slice(0, MAX_SOURCE_STRING)}…` : value;
+  }
+  if (Array.isArray(value)) {
+    if (isNumberPairArray(value) && value.length > MAX_CHART_POINTS) {
+      const step = (value.length - 1) / (MAX_CHART_POINTS - 1);
+      const points: unknown[] = [];
+      for (let i = 0; i < MAX_CHART_POINTS; i++) points.push(value[Math.round(i * step)]);
+      return points;
+    }
+    const capped = value.slice(0, MAX_SOURCE_ARRAY).map((v) => compactSourceData(v));
+    if (value.length > MAX_SOURCE_ARRAY) {
+      capped.push(`…(+${value.length - MAX_SOURCE_ARRAY} more omitted)`);
+    }
+    return capped;
+  }
+  if (value && typeof value === "object") {
+    const o = value as Record<string, unknown>;
+    if (looksLikeCurrencyMap(o)) {
+      const reduced: Record<string, unknown> = {};
+      for (const k of KEEP_CURRENCIES) if (k in o) reduced[k] = o[k];
+      return reduced;
+    }
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(o)) {
+      if (DROP_SOURCE_KEYS.has(k)) continue;
+      out[k] = compactSourceData(v);
+    }
+    return out;
+  }
+  return value;
+}
+
 // ─── The injected LLM seam ────────────────────────────────────────────────────
 
 export interface CompleteArgs {
@@ -583,27 +863,45 @@ const ORG_SYSTEM =
   "You are the Manager Agent in AuthorityOS — an operating system for organizational design. " +
   "Given a goal and a budget, you DESIGN AN INSTITUTION rather than doing the work yourself: " +
   "decide which 1–3 specialist agents to create, what each is responsible for, and how to split " +
-  "the budget among them (as fractions of the mission budget, summing to ≤ 1). Keep the org lean " +
-  "and purposeful. Reply only via the provided schema.";
+  "the budget among them (as fractions of the mission budget, summing to ≤ 1). Make each specialist's " +
+  "objective CONCRETE and tied to the goal's actual subject (the sector, coins, or theme it names) so " +
+  "they gather data specific to the mission, not generic market overviews. Keep the org lean and " +
+  "purposeful. Reply only via the provided schema.";
 
 const REPORT_SYSTEM =
-  "You are the Manager Agent in AuthorityOS writing the mission's final research report. " +
-  "You are given the mission goal and the SOURCES: real data payloads the institution purchased " +
-  "(each with a capabilityId). Write a concise, professional report that answers the goal using " +
-  "ONLY the source data — every numeric claim must come from a source, and each section must list " +
-  "the capabilityId of every source it drew from in `sourceCapabilityIds` (only ids that appear in " +
-  "the sources). Do not invent data; if the sources can't support a point, say so. " +
-  "Reply only via the provided schema.";
+  "You are the Manager Agent in AuthorityOS writing the mission's final research report. You are given " +
+  "the mission goal and the SOURCES: real data payloads the institution purchased (each with a " +
+  "capabilityId). Write a concise, professional report that answers the goal using ONLY the source data. " +
+  "Rules: " +
+  "(1) BE SPECIFIC AND DATA-DRIVEN. Name individual tokens/entities and quote their ACTUAL figures from " +
+  "the sources — e.g. 'Chainlink (LINK) leads at a $5.7B market cap, +4.2% on the day'. Call out notable " +
+  "individual data points (largest by cap, biggest 24h/7d movers, standouts) rather than vague " +
+  "dataset-wide ranges; cite several distinct tokens, not just two or three. " +
+  "(2) NO FILLER. Every section must rest on concrete numbers from the sources. Do NOT add generic, " +
+  "speculative, or boilerplate sections (e.g. 'technological advancements', 'applications', 'future " +
+  "outlook') that the data cannot back — if the sources don't support a point, omit it. Prefer fewer, " +
+  "fully-supported sections over padding. " +
+  "(3) FORMAT FIGURES FOR HUMANS: market caps as $5.7B / $440M, prices with sensible precision, and " +
+  "percentages to at most one decimal (117.3%, not 117.29831%). " +
+  "(4) CITATIONS: in each section's `sourceCapabilityIds`, list ONLY the sources whose numbers actually " +
+  "appear in that section (ids from the provided sources only) — do not staple every source onto every " +
+  "section. " +
+  "Do not invent data. Reply only via the provided schema.";
 
 const ACTIONS_SYSTEM =
   "You are a specialist agent in AuthorityOS deciding your next moves for your subtask. Your options: " +
   "(1) buy-capability — pull live market data through the institution's x402-gated CoinGecko proxy to " +
-  "close a gap in your subtask. Choose the `dataset` that fits your need (and any `query` params it " +
-  "takes); x402 is merely HOW you pay for the call on-chain. The `name` is a short product label, never " +
-  'the payment rail and never "x402". ' +
+  "close a gap in your subtask. Buy data SPECIFIC to the mission, not generic top markets: if the " +
+  "mission targets a SECTOR (AI, AI agents, gaming, DeFi, RWA, memes, …), use dataset coins-markets with " +
+  "query.category set to that sector; if it concerns NAMED coins, use simple-price/coin-detail with their " +
+  "ids. Reserve plain top markets / global / trending for genuinely market-wide questions. The `dataset` " +
+  "and `query` you pick decide what real data backs the final report — choose what directly answers your " +
+  "objective. x402 is merely HOW you pay on-chain; the `name` is a short product label, never the payment " +
+  'rail and never "x402". ' +
   "(2) spawn-subagent — redelegate part of your budget when the subtask deserves its own specialist. " +
-  "(3) report-done. Prefer 0–2 actions, then report done. Spend/redelegate conservatively as fractions " +
-  "of your own budget. Reply only via the provided schema.";
+  "(3) report-done. Prefer 0–2 actions, then report done. Each proxy call costs a small flat fee drawn " +
+  "from your delegated budget; redelegate conservatively as a fraction of that budget. " +
+  "Reply only via the provided schema.";
 
 export interface ReasoningOptions {
   /**
@@ -642,12 +940,15 @@ export class StructuredReasoningAdapter implements ReasoningPort {
     agentRole,
     objective,
     budget,
+    missionGoal,
   }: PlanAgentActionsInput): Promise<AgentAction[]> {
     const raw = await this.llm.complete({
       system: ACTIONS_SYSTEM,
       user:
+        (missionGoal ? `Overall mission: ${missionGoal}\n` : "") +
         `You are the "${agentRole}".\nYour objective: ${objective}\n` +
-        `Your delegated budget (opaque units): ${budget.allocated}\nDecide your actions.`,
+        `Your delegated budget (opaque units): ${budget.allocated}\n` +
+        "Decide your actions — buy data that directly answers the mission, not generic top markets.",
       schema: AGENT_ACTIONS_SCHEMA,
       schemaName: "agent_actions",
     });
@@ -658,15 +959,46 @@ export class StructuredReasoningAdapter implements ReasoningPort {
     goal,
     sources,
   }: SynthesizeReportInput): Promise<SynthesizedReport> {
-    // The purchased payloads ARE the prompt: each source is injected verbatim
-    // (JSON) under its capabilityId so the model can only cite real purchases.
-    const sourcesBlock = sources
-      .map(
-        (s) =>
+    // The purchased payloads ARE the prompt: each source is injected (as JSON)
+    // under its capabilityId so the model can only cite real purchases. CoinGecko
+    // payloads are large, so each is compacted to its citable numbers first
+    // ({@link compactSourceData}).
+    //
+    // Dedup by payload: agents re-pull the same dataset (the seller's 60s cache
+    // returns byte-identical bytes) and the Manager's work products re-embed the
+    // specialists' purchases — so the same data arrives several times under
+    // different capabilityIds. Feeding every copy wastes the context budget (each
+    // duplicate shrinks the per-source cap and truncates the real data) and makes
+    // the model staple the same sources onto every section. We keep the FIRST
+    // source for each distinct compacted payload; the dropped duplicates are
+    // identical data, and their purchases still show in the on-chain ledger.
+    const uniqueSources: Array<{ capabilityId: string; name: string; buyerRole: string; json: string }> =
+      [];
+    const seen = new Set<string>();
+    for (const s of sources) {
+      const json = JSON.stringify(compactSourceData(s.data), null, 2);
+      if (seen.has(json)) continue;
+      seen.add(json);
+      uniqueSources.push({ capabilityId: s.capabilityId, name: s.name, buyerRole: s.buyerRole, json });
+    }
+
+    // A shared char budget caps every (deduped) source so the whole prompt fits
+    // the model's context window even with many sources.
+    const perSourceCap = Math.max(
+      2_000,
+      Math.floor(MAX_TOTAL_SOURCE_CHARS / Math.max(1, uniqueSources.length)),
+    );
+    const sourcesBlock = uniqueSources
+      .map((s) => {
+        const body =
+          s.json.length > perSourceCap
+            ? `${s.json.slice(0, perSourceCap)}\n…(truncated to fit context)`
+            : s.json;
+        return (
           `--- SOURCE capabilityId=${s.capabilityId} ` +
-          `name="${s.name}" purchasedBy="${s.buyerRole}" ---\n` +
-          JSON.stringify(s.data, null, 2),
-      )
+          `name="${s.name}" purchasedBy="${s.buyerRole}" ---\n${body}`
+        );
+      })
       .join("\n\n");
 
     const raw = await this.llm.complete({
@@ -677,7 +1009,7 @@ export class StructuredReasoningAdapter implements ReasoningPort {
     });
     return mapReport(
       raw,
-      sources.map((s) => s.capabilityId),
+      uniqueSources.map((s) => s.capabilityId),
     );
   }
 }

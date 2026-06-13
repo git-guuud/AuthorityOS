@@ -180,10 +180,17 @@ export class RealPaymentAdapter implements PaymentPort {
       headers: http.encodePaymentSignatureHeader(payload),
     });
     if (!paidRes.ok) {
+      // In x402 v2 a rejected payment is a *re-issued 402 challenge*: the body is
+      // an empty `{}` and the real reason (the facilitator's `invalidReason`) is
+      // base64'd into the PAYMENT-REQUIRED header as `error`. Decode it so the
+      // failure is diagnosable instead of an opaque "HTTP 402 — {}".
+      const reason = decodeChallengeError(() => paidRes.headers.get("PAYMENT-REQUIRED"));
       const body = await paidRes.text().catch(() => "");
+      const detail =
+        reason ?? (body && body.trim() !== "{}" ? body.slice(0, 200) : undefined);
       throw new Error(
         `x402 buyer: paid request to ${endpoint} failed HTTP ${paidRes.status}` +
-          (body ? ` — ${body.slice(0, 200)}` : ""),
+          (detail ? ` — ${detail}` : " — payment rejected (no reason given)"),
       );
     }
     const settle = http.getPaymentSettleResponse((n) => paidRes.headers.get(n));
@@ -261,6 +268,28 @@ export function atomicUsdcToPriceUsd(price: TokenAmount): string {
   const whole = p / 1_000_000n;
   const frac = (p % 1_000_000n).toString().padStart(6, "0").replace(/0+$/, "");
   return frac ? `$${whole}.${frac}` : `$${whole}`;
+}
+
+/**
+ * Decode the `error` (the facilitator's `invalidReason`) out of a re-issued 402
+ * challenge. In x402 v2 a rejected payment comes back as a fresh challenge whose
+ * body is `{}` and whose `{ x402Version, error, accepts }` object is base64'd into
+ * the PAYMENT-REQUIRED header — so the only place the rejection reason lives is
+ * that header. Returns undefined if the header is missing or unparseable.
+ */
+function decodeChallengeError(getHeader: () => string | null): string | undefined {
+  const header = getHeader();
+  if (!header) return undefined;
+  try {
+    const decoded = JSON.parse(
+      Buffer.from(header, "base64").toString("utf8"),
+    ) as { error?: unknown };
+    return typeof decoded.error === "string" && decoded.error.length > 0
+      ? decoded.error
+      : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /**

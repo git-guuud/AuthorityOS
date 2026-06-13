@@ -36,6 +36,9 @@ const proxy = new CoinGeckoProxy({
   freshTtlMs: Number(process.env.CAPABILITIES_CACHE_TTL_MS ?? 60_000),
   apiKey: process.env.COINGECKO_API_KEY,
   apiKeyHeader: process.env.COINGECKO_API_KEY_HEADER,
+  maxRetries: process.env.CAPABILITIES_MAX_RETRIES
+    ? Number(process.env.CAPABILITIES_MAX_RETRIES)
+    : undefined,
 });
 
 const app = createCapabilityApp({

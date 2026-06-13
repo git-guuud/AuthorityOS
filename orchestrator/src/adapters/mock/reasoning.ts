@@ -20,6 +20,7 @@ import type {
   SynthesizedReport,
 } from "../../ports/index.js";
 import {
+  coingeckoCallPrice,
   coingeckoEndpoint,
   defaultCapabilitiesBaseUrl,
 } from "../reasoning/core.js";
@@ -69,7 +70,9 @@ export class MockReasoningAdapter implements ReasoningPort {
           endpoint: coingeckoEndpoint(this.capabilitiesBaseUrl, "coins-markets", {
             category: "gaming",
           }),
-          price: pct(budget.allocated, 15n),
+          // The seller's flat per-call fee — the metered proxy charges the same
+          // regardless of dataset (bounded on-chain by the budget cap).
+          price: coingeckoCallPrice(),
         },
         {
           type: "spawn-subagent",

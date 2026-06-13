@@ -36,10 +36,30 @@ describe("VeniceLLM (fake fetch — no network)", () => {
       type: "json_schema",
       json_schema: { name: "org_plan", schema: { type: "object" } },
     });
+    // Neither "sys" nor "usr" mentions JSON, so the adapter appends the nudge
+    // (Qwen/json_object backends 400 without the literal word "json").
     expect(sent.messages).toEqual([
-      { role: "system", content: "sys" },
+      {
+        role: "system",
+        content: "sys\n\nReturn ONLY a single JSON object that conforms to the provided schema.",
+      },
       { role: "user", content: "usr" },
     ]);
+  });
+
+  it("does NOT append the JSON nudge when a prompt already mentions json", async () => {
+    const fetchImpl = fakeFetch({ ok: true });
+    const llm = new VeniceLLM({ ...OPTS, fetchImpl });
+    await llm.complete({
+      system: "Reply only as JSON matching the schema.",
+      user: "usr",
+      schema: {},
+      schemaName: "x",
+    });
+    const mock = fetchImpl as unknown as ReturnType<typeof vi.fn>;
+    const sent = JSON.parse(mock.mock.calls[0]![1].body as string);
+    // Unchanged — exactly one mention of json, no duplicated nudge.
+    expect(sent.messages[0].content).toBe("Reply only as JSON matching the schema.");
   });
 
   it("throws a ReasoningError on a non-2xx Venice response", async () => {

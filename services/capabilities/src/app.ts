@@ -132,7 +132,9 @@ export function createCapabilityApp(config: CapabilityServerConfig): Express {
     res.json(products.list().map((p) => ({ ...p, network })));
   });
 
-  app.post("/agent-products", express.json(), (req, res) => {
+  // A generous body limit: a work product embeds the (compacted) data payloads it
+  // was built from, which still runs larger than express.json()'s 100kb default.
+  app.post("/agent-products", express.json({ limit: "5mb" }), (req, res) => {
     let product;
     try {
       product = products.register(req.body);

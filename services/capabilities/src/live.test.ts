@@ -164,10 +164,80 @@ describe("caching + resilience", () => {
     expect(fallback.data).toEqual(live.data); // the cached real body
   });
 
-  it("treats a non-2xx upstream response as a failure", async () => {
-    const fetchImpl = (async () => new Response("rate limited", { status: 429 })) as typeof fetch;
+  it("retries coins/markets without an invalid category instead of failing a paid call", async () => {
+    // CoinGecko 404s an unknown category id; the un-filtered call is valid.
+    const fetchImpl = vi.fn(async (input: string | URL) => {
+      const url = String(input);
+      if (url.includes("category=")) {
+        return new Response(JSON.stringify({ error: "no category" }), { status: 404 });
+      }
+      return new Response(JSON.stringify(MARKETS_FIXTURE), {
+        headers: { "content-type": "application/json" },
+      });
+    }) as unknown as typeof fetch;
+
     const proxy = new CoinGeckoProxy({ fetchImpl });
+    const result = await proxy.fetchDataset(
+      "coins/markets",
+      "vs_currency=usd&order=market_cap_desc&category=bogus-sector",
+    );
+
+    // The buyer still gets live data — from the category-stripped retry.
+    expect(result.live).toBe(true);
+    expect(result.data).toEqual(MARKETS_FIXTURE);
+    expect(result.query).toBe("vs_currency=usd&order=market_cap_desc");
+    expect(fetchImpl).toHaveBeenCalledTimes(2); // failed-with-category, then succeeded-without
+  });
+
+  it("retries a transient 429 with backoff, then succeeds (no failed paid call)", async () => {
+    let calls = 0;
+    const fetchImpl = vi.fn(async () => {
+      calls += 1;
+      return calls === 1
+        ? new Response("rate limited", { status: 429 })
+        : new Response(JSON.stringify(GLOBAL_FIXTURE), {
+            headers: { "content-type": "application/json" },
+          });
+    }) as unknown as typeof fetch;
+    const sleeps: number[] = [];
+
+    const proxy = new CoinGeckoProxy({
+      fetchImpl,
+      sleepImpl: async (ms) => {
+        sleeps.push(ms);
+      },
+    });
+    const result = await proxy.fetchDataset("global");
+
+    expect(result.live).toBe(true);
+    expect(result.data).toEqual(GLOBAL_FIXTURE);
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    expect(sleeps).toEqual([600]); // one backoff before the successful retry
+  });
+
+  it("does NOT retry a 404 (fails fast for the caller's fallbacks)", async () => {
+    const fetchImpl = vi.fn(
+      async () => new Response("not found", { status: 404 }),
+    ) as unknown as typeof fetch;
+    const proxy = new CoinGeckoProxy({ fetchImpl, sleepImpl: async () => {} });
+    await expect(proxy.fetchDataset("global")).rejects.toThrow(/HTTP 404/);
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
+  it("gives up after maxRetries of sustained 429s", async () => {
+    const fetchImpl = vi.fn(
+      async () => new Response("rate limited", { status: 429 }),
+    ) as unknown as typeof fetch;
+    const proxy = new CoinGeckoProxy({ fetchImpl, maxRetries: 2, sleepImpl: async () => {} });
     await expect(proxy.fetchDataset("global")).rejects.toThrow(/HTTP 429/);
+    expect(fetchImpl).toHaveBeenCalledTimes(3); // initial + 2 retries
+  });
+
+  it("treats a non-2xx upstream response as a failure", async () => {
+    // 400 is non-retryable, so this fails immediately (429/5xx are retried).
+    const fetchImpl = (async () => new Response("bad request", { status: 400 })) as typeof fetch;
+    const proxy = new CoinGeckoProxy({ fetchImpl });
+    await expect(proxy.fetchDataset("global")).rejects.toThrow(/HTTP 400/);
   });
 
   it("aborts a hung upstream via the request timeout", async () => {

@@ -2,33 +2,25 @@
 
 import { useMemo, useState } from "react";
 import type { AuthorityEvent } from "@authorityos/shared";
+import { COLORS, FONT_MONO } from "@/lib/theme";
+import { useToast } from "@/lib/toast";
 
 /** Format a smallest-unit token amount (USDC 6dp) as a human USDC string. */
-function usdc(amount: string): string {
-  return `${(Number(amount) / 1e6).toFixed(2)} USDC`;
-}
-
+const usdc = (amount: string): string =>
+  `${(Number(amount) / 1e6).toFixed(2)} USDC`;
 /** ISO datetime → HH:MM:SS. */
-function clockTime(iso: string): string {
-  return iso.length >= 19 ? iso.slice(11, 19) : iso;
-}
+const clockTime = (iso: string): string =>
+  iso.length >= 19 ? iso.slice(11, 19) : iso;
+const short = (hash: string): string => `${hash.slice(0, 6)}…${hash.slice(-4)}`;
 
 type Tone = "authority" | "spend" | "revoke" | "active" | "muted";
 
 const DOT: Record<Tone, string> = {
-  authority: "bg-authority",
-  spend: "bg-spend",
-  revoke: "bg-revoke",
-  active: "bg-active",
-  muted: "bg-slate-600",
-};
-
-const TEXT: Record<Tone, string> = {
-  authority: "text-authority",
-  spend: "text-spend",
-  revoke: "text-revoke",
-  active: "text-active",
-  muted: "text-slate-400",
+  authority: COLORS.auth,
+  spend: COLORS.spend,
+  revoke: COLORS.blocked,
+  active: COLORS.active,
+  muted: COLORS.faint,
 };
 
 interface Row {
@@ -37,11 +29,7 @@ interface Row {
   detail?: string;
 }
 
-/**
- * Map an event to a timeline row. `roleOf` resolves an agentId to a human role
- * from earlier events in the same log — so the timeline stays self-contained and
- * readable even after the graph has dissolved.
- */
+/** Map an event to a history row; `roleOf` resolves agentIds to human roles. */
 function describe(
   event: AuthorityEvent,
   roleOf: (agentId: string) => string,
@@ -108,41 +96,51 @@ function describe(
   }
 }
 
-/** A clearly-labelled link to an on-chain tx, or a mocked badge while stubbed. */
+/** A BaseScan link (or mocked badge) for a transaction.updated event. */
 function TxBadge({ event }: { event: AuthorityEvent }) {
+  const { toast } = useToast();
   if (event.type !== "transaction.updated") return null;
   const tx = event.payload;
-  if (tx.explorerUrl && tx.hash) {
-    return (
-      <a
-        href={tx.explorerUrl}
-        target="_blank"
-        rel="noreferrer"
-        className="ml-2 font-mono text-[10px] text-authority hover:underline"
-      >
-        {tx.hash.slice(0, 6)}…{tx.hash.slice(-4)} ↗
-      </a>
-    );
-  }
-  if (tx.mocked) {
-    return (
-      <span className="ml-2 rounded bg-spend/15 px-1 text-[9px] uppercase text-spend">
-        mocked
-      </span>
-    );
-  }
-  return null;
+  const isLink = tx.explorerUrl && tx.hash;
+  if (!isLink && !tx.mocked) return null;
+  return (
+    <button
+      onClick={() => {
+        if (isLink) {
+          window.open(tx.explorerUrl!, "_blank", "noopener");
+          toast("Opening BaseScan ↗", short(tx.hash!));
+        } else {
+          toast("Signed in MetaMask", "no on-chain tx");
+        }
+      }}
+      style={{
+        marginTop: 4,
+        display: "inline-flex",
+        alignItems: "center",
+        gap: 5,
+        padding: "2px 8px",
+        borderRadius: 6,
+        cursor: "pointer",
+        background: isLink ? "rgba(52,210,232,.06)" : "rgba(255,255,255,.05)",
+        border: `1px solid ${isLink ? "rgba(52,210,232,.25)" : "rgba(255,255,255,.14)"}`,
+        color: isLink ? COLORS.spendSoft : COLORS.dim,
+        fontFamily: FONT_MONO,
+        fontSize: 10,
+      }}
+    >
+      {isLink ? `BaseScan · ${short(tx.hash!)} ↗` : "signed in MetaMask"}
+    </button>
+  );
 }
 
 /**
- * Authority history — the ordered record left after the institution dissolves.
- * Collapsible; docked bottom-left of the graph so it stays visible while the
- * graph itself empties on dissolution.
+ * Authority history — the ordered record of every authority action, newest
+ * first. Collapsible; sits beneath the authority graph and stays populated
+ * after the institution dissolves.
  */
 export function Timeline({ events }: { events: AuthorityEvent[] }) {
   const [open, setOpen] = useState(true);
 
-  // agentId → role, built from the log so rows read well after dissolution.
   const roleByAgent = useMemo(() => {
     const m = new Map<string, string>();
     for (const e of events) {
@@ -154,52 +152,147 @@ export function Timeline({ events }: { events: AuthorityEvent[] }) {
   }, [events]);
   const roleOf = (id: string) => roleByAgent.get(id) ?? `${id.slice(0, 8)}…`;
 
-  if (events.length === 0) return null;
+  // Newest first, matching the design.
+  const ordered = useMemo(() => [...events].reverse(), [events]);
 
   return (
-    <div className="absolute bottom-4 left-4 z-10 w-80 overflow-hidden rounded-xl border border-edge bg-panel/95 shadow-2xl shadow-black/50 backdrop-blur">
+    <div
+      style={{
+        flex: "0 0 auto",
+        borderRadius: 14,
+        background:
+          "linear-gradient(180deg, rgba(255,255,255,.05), rgba(255,255,255,.018))",
+        border: "1px solid rgba(255,255,255,.08)",
+        backdropFilter: "blur(14px)",
+        overflow: "hidden",
+      }}
+    >
       <button
         onClick={() => setOpen((o) => !o)}
-        className="flex w-full items-center justify-between px-4 py-2.5 text-left transition hover:bg-white/5"
+        style={{
+          width: "100%",
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+          padding: "12px 16px",
+          cursor: "pointer",
+          background: "transparent",
+          border: "none",
+        }}
       >
-        <span className="flex items-center gap-2">
-          <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-300">
+        <div style={{ display: "flex", alignItems: "center", gap: 9 }}>
+          <span style={{ fontSize: 13, fontWeight: 600, color: "#c3cadb" }}>
             Authority history
           </span>
-          <span className="rounded-full bg-edge px-1.5 text-[10px] text-slate-400">
+          <span
+            style={{
+              fontSize: 10,
+              padding: "1px 7px",
+              borderRadius: 999,
+              background: "rgba(255,255,255,.06)",
+              color: "#828ba3",
+              fontFamily: FONT_MONO,
+            }}
+          >
             {events.length}
           </span>
+        </div>
+        <span
+          style={{
+            color: COLORS.faint,
+            fontSize: 13,
+            transform: open ? "rotate(0deg)" : "rotate(-90deg)",
+            transition: "transform .25s",
+          }}
+        >
+          ⌄
         </span>
-        <span className="text-slate-500">{open ? "▾" : "▸"}</span>
       </button>
 
-      {open && (
-        <ol className="max-h-72 overflow-y-auto px-3 pb-3">
-          {events.map((event) => {
+      {open && events.length > 0 && (
+        <div
+          className="scroll"
+          style={{ maxHeight: 206, overflowY: "auto", padding: "2px 16px 14px" }}
+        >
+          {ordered.map((event) => {
             const { tone, title, detail } = describe(event, roleOf);
             return (
-              <li
+              <div
                 key={`${event.missionId}:${event.seq}`}
-                className="flex items-start gap-2.5 border-t border-edge/60 py-1.5 first:border-t-0"
+                style={{ display: "flex", gap: 11, padding: "7px 0" }}
               >
-                <span className={`mt-1 h-1.5 w-1.5 shrink-0 rounded-full ${DOT[tone]}`} />
-                <span className="w-10 shrink-0 pt-px font-mono text-[10px] text-slate-600">
-                  {clockTime(event.at)}
-                </span>
-                <span className="min-w-0 flex-1">
-                  <span className={`text-[11px] ${TEXT[tone]}`}>{title}</span>
-                  <TxBadge event={event} />
+                <div
+                  style={{
+                    flex: "0 0 auto",
+                    display: "flex",
+                    flexDirection: "column",
+                    alignItems: "center",
+                    paddingTop: 3,
+                  }}
+                >
+                  <span
+                    style={{
+                      width: 8,
+                      height: 8,
+                      borderRadius: "50%",
+                      background: DOT[tone],
+                      boxShadow: `0 0 7px ${DOT[tone]}`,
+                    }}
+                  />
+                  <span
+                    style={{
+                      flex: 1,
+                      width: 1,
+                      background: "rgba(255,255,255,.08)",
+                      marginTop: 3,
+                    }}
+                  />
+                </div>
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "baseline",
+                      justifyContent: "space-between",
+                      gap: 8,
+                    }}
+                  >
+                    <span
+                      style={{ fontSize: 12.5, color: "#c3cadb", lineHeight: 1.4 }}
+                    >
+                      {title}
+                    </span>
+                    <span
+                      style={{
+                        flex: "0 0 auto",
+                        fontSize: 10,
+                        color: COLORS.faint,
+                        fontFamily: FONT_MONO,
+                      }}
+                    >
+                      {clockTime(event.at)}
+                    </span>
+                  </div>
                   {detail && (
-                    <span className="block truncate text-[10px] text-slate-500">{detail}</span>
+                    <div
+                      style={{
+                        fontSize: 11,
+                        color: COLORS.faint,
+                        marginTop: 2,
+                        whiteSpace: "nowrap",
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                      }}
+                    >
+                      {detail}
+                    </div>
                   )}
-                </span>
-                <span className="shrink-0 pt-px font-mono text-[9px] text-slate-700">
-                  #{event.seq}
-                </span>
-              </li>
+                  <TxBadge event={event} />
+                </div>
+              </div>
             );
           })}
-        </ol>
+        </div>
       )}
     </div>
   );
