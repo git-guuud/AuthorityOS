@@ -1,18 +1,24 @@
 /**
- * MOCK ReasoningPort — stands in for Venice until Day 4.
+ * MOCK ReasoningPort — stands in for Venice, and the fund-free demo's brain.
  *
- * Returns a deterministic, demo-friendly org plan and per-agent action lists.
- * Budgets are computed as fractions of the input so the plan scales with
- * whatever budget the mission was granted. NO Venice call happens here.
+ * Returns a deterministic, demo-friendly org GRAPH (not a flat roster) plus
+ * per-agent action lists. The graph exercises the whole pivot end to end without
+ * an LLM or live funds:
+ *   - a real DEPENDENCY edge   (Synthesis Writer consumes the Lead Analyst's output),
+ *   - data-driven GROWTH       (the Lead Analyst spawns Segment Specialists),
+ *   - a review GATE            (the Compliance Gate fires the Budget Risk Analyst
+ *                               once it breaches its delegated budget caveat).
  *
- * The *reasoning* is canned, but the capability `endpoint` it emits is REAL: it
- * resolves to the running x402 CoinGecko proxy via {@link coingeckoEndpoint}, so
- * even the deterministic demo path drives a genuine 402 → pay → settle round-trip.
+ * Budgets are computed as fractions of the input so the plan scales with whatever
+ * budget the mission was granted. NO Venice call happens here. The reasoning is
+ * canned, but the capability `endpoint` it emits is REAL: it resolves to the
+ * running x402 CoinGecko proxy via {@link coingeckoEndpoint}, so even the
+ * deterministic demo path drives a genuine 402 → pay → settle round-trip.
  */
 
+import type { OrgGraph } from "@authorityos/shared";
 import type {
   AgentAction,
-  OrgPlan,
   PlanAgentActionsInput,
   PlanOrgInput,
   ReasoningPort,
@@ -36,20 +42,56 @@ export class MockReasoningAdapter implements ReasoningPort {
     private readonly capabilitiesBaseUrl: string = defaultCapabilitiesBaseUrl(),
   ) {}
 
-  async planOrg({ goal, budget }: PlanOrgInput): Promise<OrgPlan> {
+  async planOrg({ goal, budget }: PlanOrgInput): Promise<OrgGraph> {
     return {
-      summary: `[MOCK] Org plan for "${goal}": delegate to a Research Agent (gather market data) and a Writer Agent (draft the brief).`,
-      managerBudget: budget, // manager holds the full mission cap, sub-allocates below
-      specialists: [
+      summary:
+        `[MOCK] Org graph for "${goal}": a Lead Analyst maps the landscape and ` +
+        `spawns Segment Specialists for what it discovers; a Synthesis Writer ` +
+        `drafts the brief FROM the Lead's findings; a Budget Risk Analyst is ` +
+        `watched by a Compliance Gate that fires it if it breaches its budget caveat.`,
+      managerBudget: budget, // the Manager holds the full mission cap; nodes sub-divide it
+      nodes: [
         {
-          role: "Research Agent",
-          objective: "Gather 2026 NFT gaming market data and trends.",
-          budget: pct(budget, 60n),
+          id: "lead",
+          role: "Lead Analyst",
+          objective:
+            "Map the market landscape for the goal and identify the segments worth a deep dive.",
+          budget: pct(budget, 30n),
+          dependsOn: [],
+          capabilities: ["web-search", "reasoning"],
+          // Data-driven growth: after it buys, it spawns up to 2 specialists.
+          spawnOnDiscovery: {
+            childRole: "Segment Specialist",
+            perItemBudget: pct(budget, 10n),
+            maxChildren: 2,
+          },
         },
         {
-          role: "Writer Agent",
-          objective: "Draft the launch brief from research findings.",
+          id: "synth",
+          role: "Synthesis Writer",
+          objective: "Draft the launch brief from the Lead Analyst's findings.",
           budget: pct(budget, 20n),
+          dependsOn: ["lead"], // the real dependency edge — consumes the Lead's output
+          capabilities: ["reasoning"],
+        },
+        {
+          id: "risk",
+          role: "Budget Risk Analyst",
+          objective:
+            "Stress-test the budget — deliberately probes a purchase beyond its delegated cap.",
+          budget: pct(budget, 15n),
+          dependsOn: [],
+          capabilities: ["reasoning"],
+        },
+        {
+          id: "gate",
+          role: "Compliance Gate",
+          objective:
+            "Review the Budget Risk Analyst and fire it if it breaches its delegated budget.",
+          budget: pct(budget, 5n),
+          dependsOn: ["risk"], // reviews the Risk Analyst's output
+          capabilities: [],
+          gate: true,
         },
       ],
     };
@@ -58,15 +100,16 @@ export class MockReasoningAdapter implements ReasoningPort {
   async planAgentActions({
     agentRole,
     budget,
+    dependencies,
   }: PlanAgentActionsInput): Promise<AgentAction[]> {
-    // The Research Agent drives the interesting path: hits a capability gap,
-    // buys premium data via x402, then spawns a Trend Specialist (redelegation).
-    if (agentRole === "Research Agent") {
+    // The Lead Analyst drives the interesting path: it buys premium live data via
+    // x402 (the engine then spawns Segment Specialists from what it found).
+    if (agentRole === "Lead Analyst") {
       return [
         {
           type: "buy-capability",
           name: "CoinGecko — top gaming tokens",
-          // The buyer pulls the live "gaming" category through the x402 CoinGecko proxy.
+          // Pull the live "gaming" category through the x402 CoinGecko proxy.
           endpoint: coingeckoEndpoint(this.capabilitiesBaseUrl, "coins-markets", {
             category: "gaming",
           }),
@@ -75,16 +118,42 @@ export class MockReasoningAdapter implements ReasoningPort {
           price: coingeckoCallPrice(),
         },
         {
-          type: "spawn-subagent",
-          role: "Trend Specialist",
-          objective: "Deep-dive emerging 2026 NFT gaming trends.",
-          budget: pct(budget.allocated, 30n),
+          type: "report-done",
+          summary: "[MOCK] Landscape mapped; segments identified for deep dives.",
         },
-        { type: "report-done", summary: "[MOCK] Research complete." },
       ];
     }
 
-    // Everyone else just does their work and reports done (terminates spawning).
+    // The Budget Risk Analyst deliberately probes BEYOND its delegated cap — the
+    // budget-cap caveat blocks it (a `failed` capability), which the Compliance
+    // Gate detects and fires it for (the rogue beat, made organic).
+    if (agentRole === "Budget Risk Analyst") {
+      return [
+        {
+          type: "buy-capability",
+          name: "Bulk Market Archive (risk probe)",
+          endpoint: coingeckoEndpoint(this.capabilitiesBaseUrl, "global"),
+          // 1 unit over its whole allocation — only the cap can block this.
+          price: (BigInt(budget.allocated) + 1n).toString(),
+        },
+        { type: "report-done", summary: "[MOCK] Risk probe complete." },
+      ];
+    }
+
+    // The Synthesis Writer builds on its dependencies — proof the DAG threads
+    // upstream output downstream (it plans having SEEN the Lead's findings).
+    if (agentRole === "Synthesis Writer") {
+      const n = dependencies?.length ?? 0;
+      return [
+        {
+          type: "report-done",
+          summary: `[MOCK] Brief drafted from ${n} upstream finding(s).`,
+        },
+      ];
+    }
+
+    // Spawned Segment Specialists + anyone else: do their work and report done
+    // (terminates the spawn tree).
     return [{ type: "report-done", summary: `[MOCK] ${agentRole} complete.` }];
   }
 

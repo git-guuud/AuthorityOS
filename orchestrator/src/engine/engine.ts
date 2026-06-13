@@ -31,10 +31,19 @@ import type {
   Mission,
   MissionReport,
   MissionStatus,
+  OrgCapability,
+  OrgGraph,
+  OrgNode,
   TokenAmount,
   Transaction,
 } from "@authorityos/shared";
 import { compactSourceData } from "../adapters/reasoning/core.js";
+import {
+  countDiscoveries,
+  fallbackOrgGraph,
+  topoOrder,
+  validateOrgGraph,
+} from "./orgGraph.js";
 import type { MissionState, Store } from "../store.js";
 import type {
   AgentIdentity,
@@ -157,6 +166,27 @@ function reportSourceData(capability: Capability, raw: unknown): unknown {
   return narrative;
 }
 
+/**
+ * What a graph node produced once it finished running — threaded to its
+ * downstream `dependsOn` nodes as context so the DAG is real (a node decides its
+ * actions having seen its dependencies' work). Engine-internal.
+ */
+interface NodeOutput {
+  role: string;
+  objective: string;
+  /** The node's closing findings. */
+  summary: string;
+  /** Compacted payload of its first acquired capability (downstream context). */
+  data: unknown;
+}
+
+/** A finished worker the trade phase can list + sell (role/objective/summary). */
+interface FinishedWorker {
+  agent: Agent;
+  objective: string;
+  summary: string;
+}
+
 export class OrchestrationEngine {
   constructor(private readonly deps: EngineDeps) {}
 
@@ -199,21 +229,34 @@ export class OrchestrationEngine {
     await clock.sleep(400);
     this.setMissionStatus(state, "planning");
 
-    // Manager Agent designs the institution.
-    const plan = await ports.reasoning.planOrg({
+    // Manager Agent designs the institution as a reasoned org GRAPH. The graph
+    // is the Manager's output, not a hardcoded roster — so we validate it before
+    // executing (acyclic, refs resolve, budgets ≤ cap, growth bounded). A graph
+    // that fails validation is replaced by a deterministic fallback so a
+    // misbehaving brain can never crash a live mission (crash insurance).
+    let graph = await ports.reasoning.planOrg({
       goal: mission.goal,
       budget: mission.budget,
     });
+    const validation = validateOrgGraph(graph, mission.budget);
+    if (!validation.ok) {
+      console.warn(
+        "[engine] planOrg returned an invalid org graph; running the deterministic fallback:",
+        validation.errors,
+      );
+      graph = fallbackOrgGraph(mission.budget);
+    }
+
     const manager = await this.createAgent(state, {
       parent: root,
       kind: "manager",
       role: "Manager Agent",
-      budgetCap: plan.managerBudget,
+      budgetCap: graph.managerBudget,
       caveats: [
         {
           type: "budget-cap",
           description: "Total mission budget",
-          value: plan.managerBudget,
+          value: graph.managerBudget,
         },
       ],
       // Option A: the browser pre-minted the Manager SA so it could be the
@@ -225,36 +268,18 @@ export class OrchestrationEngine {
     await clock.sleep(400);
     this.setMissionStatus(state, "executing");
 
-    // Manager delegates to the planned specialists.
-    const work: Array<{ agent: Agent; objective: string }> = [];
-    for (const spec of plan.specialists) {
-      const agent = await this.createAgent(state, {
-        parent: manager,
-        kind: "specialist",
-        role: spec.role,
-        budgetCap: spec.budget,
-        caveats: [
-          { type: "budget-cap", description: `${spec.role} budget`, value: spec.budget },
-        ],
-      });
-      work.push({ agent, objective: spec.objective });
-      await clock.sleep(300);
-    }
+    // Topologically execute the graph: each node forms via a real ERC-7710
+    // delegation, runs once its dependencies have produced their output (threaded
+    // to it as context), grows sub-teams via redelegation when it discovers it
+    // needs them, and gate nodes review + fire. Returns every finished worker.
+    const completed = await this.executeGraph(state, manager, graph);
 
-    // Rogue beat: the LAST planned specialist is the designated rogue (capture
-    // its id now — the work queue is consumed below).
-    const rogueAgentId = opts.rogueBeat ? work.at(-1)?.agent.id : undefined;
-
-    // Each agent executes its action plan; spawned sub-agents join the queue.
-    // Finished workers are retained — their summaries become the work products
-    // they sell in the trade phase below.
-    const completed: Array<{ agent: Agent; objective: string; summary: string }> = [];
-    while (work.length > 0) {
-      const { agent, objective } = work.shift()!;
-      const result = await this.runAgentActions(state, agent, objective);
-      work.push(...result.spawned);
-      completed.push({ agent, objective, summary: result.summary });
-    }
+    // Rogue beat: pick the last finished worker that still holds authority (a
+    // gate may have already fired one). It overspends, then waits to be fired.
+    const rogueAgentId = opts.rogueBeat
+      ? [...completed].reverse().find((c) => !this.authorityRevoked(state, c.agent.id))
+          ?.agent.id
+      : undefined;
 
     // Agent-to-agent x402 economy: every finished specialist LISTS its work
     // product on the marketplace (payTo = its own address) and the Manager BUYS
@@ -339,27 +364,111 @@ export class OrchestrationEngine {
   }
 
   /**
-   * Run one agent's reasoning-decided actions. Returns any sub-agents it
-   * spawned (so the caller can run their action plans too) plus the agent's
-   * closing summary — the findings it later sells as its work product.
+   * Topologically execute a reasoned org graph. Each node, in dependency order,
+   * forms via a real ERC-7710 delegation (Manager → node), then either:
+   *   - GATE: reviews its `dependsOn` agents and may flag/fire (no work of its own);
+   *   - WORKER: runs its reasoning-decided actions with its dependencies' outputs
+   *     threaded in as context, and — if it declared `spawnOnDiscovery` — grows a
+   *     sub-team via real redelegation from what it discovered.
+   * Returns every finished worker (gates excluded) for the trade phase.
    */
-  private async runAgentActions(
+  private async executeGraph(
+    state: MissionState,
+    manager: Agent,
+    graph: OrgGraph,
+  ): Promise<FinishedWorker[]> {
+    const order = topoOrder(graph);
+    const nodeById = new Map(graph.nodes.map((n) => [n.id, n] as const));
+    const nodeAgent = new Map<string, Agent>(); // node id → its specialist agent
+    const nodeOutput = new Map<string, NodeOutput>();
+    const completed: FinishedWorker[] = [];
+
+    for (const nodeId of order) {
+      const node = nodeById.get(nodeId);
+      if (!node) continue;
+      if (state.agents.size >= MAX_AGENTS) {
+        console.warn(`[engine] MAX_AGENTS reached; skipping node "${node.role}"`);
+        break;
+      }
+
+      // The Manager delegates this node its budget cap (manager → node edge).
+      const agent = await this.createAgent(state, {
+        parent: manager,
+        kind: "specialist",
+        role: node.role,
+        budgetCap: node.budget,
+        caveats: [
+          { type: "budget-cap", description: `${node.role} budget`, value: node.budget },
+        ],
+      });
+      nodeAgent.set(nodeId, agent);
+
+      // Its dependencies' outputs become its context.
+      const deps = node.dependsOn
+        .map((id) => nodeOutput.get(id))
+        .filter((o): o is NodeOutput => o != null);
+
+      if (node.gate) {
+        const reviewed = node.dependsOn
+          .map((id) => nodeAgent.get(id))
+          .filter((a): a is Agent => a != null);
+        await this.runGateNode(state, agent, reviewed);
+        continue; // a gate produces no work product
+      }
+
+      const result = await this.runNodeWork(state, agent, {
+        role: node.role,
+        objective: node.objective,
+        budget: agent.budget,
+        capabilities: node.capabilities,
+        deps,
+        spawnOnDiscovery: node.spawnOnDiscovery,
+        allowReasoningSpawn: true,
+      });
+      nodeOutput.set(nodeId, result.output);
+      completed.push({ agent, objective: node.objective, summary: result.output.summary });
+      completed.push(...result.children);
+    }
+
+    return completed;
+  }
+
+  /**
+   * Run one worker agent's reasoning-decided actions, with its dependencies'
+   * outputs threaded in as context. Returns its {@link NodeOutput} (findings +
+   * the data it bought, for downstream nodes) plus any sub-agents it grew (from a
+   * reasoning `spawn-subagent` and/or its declared `spawnOnDiscovery`).
+   */
+  private async runNodeWork(
     state: MissionState,
     agent: Agent,
-    objective: string,
-  ): Promise<{
-    spawned: Array<{ agent: Agent; objective: string }>;
-    summary: string;
-  }> {
+    ctx: {
+      role: string;
+      objective: string;
+      budget: Budget;
+      capabilities?: OrgCapability[];
+      deps: NodeOutput[];
+      spawnOnDiscovery?: OrgNode["spawnOnDiscovery"];
+      /** Children don't spawn further (bounds the tree); only nodes do. */
+      allowReasoningSpawn: boolean;
+    },
+  ): Promise<{ output: NodeOutput; children: FinishedWorker[] }> {
     const { ports, clock } = this.deps;
-    const spawned: Array<{ agent: Agent; objective: string }> = [];
+    const children: FinishedWorker[] = [];
     let summary = "";
 
     const actions = await ports.reasoning.planAgentActions({
-      agentRole: agent.role,
-      objective,
-      budget: agent.budget,
+      agentRole: ctx.role,
+      objective: ctx.objective,
+      budget: ctx.budget,
       missionGoal: state.mission.goal,
+      capabilities: ctx.capabilities,
+      dependencies: ctx.deps.map((d) => ({
+        role: d.role,
+        objective: d.objective,
+        summary: d.summary,
+        data: d.data,
+      })),
     });
 
     for (const action of actions) {
@@ -369,33 +478,23 @@ export class OrchestrationEngine {
           break;
 
         case "spawn-subagent": {
-          if (state.agents.size >= MAX_AGENTS) {
-            console.warn(`[engine] MAX_AGENTS reached; skipping ${action.role}`);
-            break;
-          }
-          // A fired agent cannot redelegate: its own grant is gone, so a child
-          // delegation would no longer be a subset of anything it holds.
-          if (this.authorityRevoked(state, agent.id)) {
-            console.warn(
-              `[engine] ${agent.role} was revoked mid-mission; skipping spawn of ${action.role}`,
+          if (!ctx.allowReasoningSpawn) break; // children are leaves
+          const child = await this.redelegateChild(
+            state,
+            agent,
+            action.role,
+            action.budget,
+          );
+          if (child) {
+            const childSummary = await this.runLeafWork(
+              state,
+              child,
+              action.role,
+              action.objective,
+              ctx.deps,
             );
-            break;
+            children.push({ agent: child, objective: action.objective, summary: childSummary });
           }
-          const sub = await this.createAgent(state, {
-            parent: agent,
-            kind: "specialist",
-            role: action.role,
-            budgetCap: action.budget,
-            caveats: [
-              {
-                type: "budget-cap",
-                description: `${action.role} budget`,
-                value: action.budget,
-              },
-            ],
-            redelegate: true, // subset of the agent's own authority
-          });
-          spawned.push({ agent: sub, objective: action.objective });
           break;
         }
 
@@ -407,7 +506,154 @@ export class OrchestrationEngine {
       await clock.sleep(300);
     }
 
-    return { spawned, summary };
+    const output: NodeOutput = {
+      role: ctx.role,
+      objective: ctx.objective,
+      summary,
+      data: this.nodeData(state, agent.id),
+    };
+
+    // Bounded data-driven growth: read what it bought, spawn ≤ maxChildren helpers
+    // via real redelegation. The new nodes join the live graph and run too.
+    if (ctx.spawnOnDiscovery) {
+      const grown = await this.spawnDiscoveryChildren(
+        state,
+        agent,
+        ctx.spawnOnDiscovery,
+        output,
+      );
+      children.push(...grown);
+    }
+
+    return { output, children };
+  }
+
+  /**
+   * `spawnOnDiscovery` execution: how many helpers the node discovered it needs
+   * (derived from the data it bought, capped at `maxChildren`), each formed via a
+   * real ERC-7710 redelegation from the node's own authority and run as a leaf.
+   */
+  private async spawnDiscoveryChildren(
+    state: MissionState,
+    parent: Agent,
+    spawn: NonNullable<OrgNode["spawnOnDiscovery"]>,
+    parentOutput: NodeOutput,
+  ): Promise<FinishedWorker[]> {
+    const children: FinishedWorker[] = [];
+    const count = this.discoveryCount(parentOutput, spawn.maxChildren);
+    for (let i = 0; i < count; i++) {
+      if (state.agents.size >= MAX_AGENTS) break;
+      if (this.authorityRevoked(state, parent.id)) break;
+      const role = `${spawn.childRole} ${i + 1}`;
+      const objective = `Deep-dive segment ${i + 1} discovered by the ${parent.role}.`;
+      const child = await this.redelegateChild(state, parent, role, spawn.perItemBudget);
+      if (!child) break;
+      const summary = await this.runLeafWork(state, child, role, objective, [parentOutput]);
+      children.push({ agent: child, objective, summary });
+    }
+    return children;
+  }
+
+  /**
+   * Items the node "discovered" in what it bought → how many sub-agents to spawn,
+   * always ≥ 1 and capped at `maxChildren`. When the payload carries no countable
+   * array, default to the node's full `maxChildren` complement.
+   */
+  private discoveryCount(output: NodeOutput, maxChildren: number): number {
+    const found = countDiscoveries(output.data);
+    const n = found > 0 ? found : maxChildren;
+    return Math.max(1, Math.min(maxChildren, n));
+  }
+
+  /**
+   * Run a spawned child (or any leaf): its reasoning actions, but it never spawns
+   * further and never grows a sub-team — keeping the tree bounded. Returns its
+   * closing summary (its work product in the trade phase).
+   */
+  private async runLeafWork(
+    state: MissionState,
+    agent: Agent,
+    role: string,
+    objective: string,
+    deps: NodeOutput[],
+  ): Promise<string> {
+    const result = await this.runNodeWork(state, agent, {
+      role,
+      objective,
+      budget: agent.budget,
+      deps,
+      allowReasoningSpawn: false,
+    });
+    return result.output.summary;
+  }
+
+  /**
+   * Redelegate a subset of an agent's authority to a fresh child (ERC-7710
+   * redelegation). Returns null (skipping) when the agent cap is hit or the
+   * parent's own grant has been revoked — a fired agent can't redelegate.
+   */
+  private async redelegateChild(
+    state: MissionState,
+    parent: Agent,
+    role: string,
+    budget: TokenAmount,
+  ): Promise<Agent | null> {
+    if (state.agents.size >= MAX_AGENTS) {
+      console.warn(`[engine] MAX_AGENTS reached; skipping spawn of "${role}"`);
+      return null;
+    }
+    if (this.authorityRevoked(state, parent.id)) {
+      console.warn(
+        `[engine] ${parent.role} was revoked mid-mission; skipping spawn of "${role}"`,
+      );
+      return null;
+    }
+    return this.createAgent(state, {
+      parent,
+      kind: "specialist",
+      role,
+      budgetCap: budget,
+      caveats: [{ type: "budget-cap", description: `${role} budget`, value: budget }],
+      redelegate: true, // subset of the parent's own authority
+    });
+  }
+
+  /**
+   * A GATE node's review (the rogue beat, made organic): it evaluates each of its
+   * `dependsOn` agents and FIRES any that breached its delegated budget — i.e.
+   * recorded a `failed` capability (a buy the budget-cap caveat blocked). Firing
+   * reuses the exact off-chain revocation teardown dissolution uses, so the
+   * flagged agent's authority provably stops working. A clean agent passes.
+   */
+  private async runGateNode(
+    state: MissionState,
+    gate: Agent,
+    reviewed: Agent[],
+  ): Promise<void> {
+    this.updateAgent(state, gate.id, { status: "working" });
+    for (const dep of reviewed) {
+      const breached = [...state.capabilities.values()].some(
+        (c) => c.ownerAgentId === dep.id && c.status === "failed",
+      );
+      if (!breached) continue;
+      const inbound = this.inboundDelegation(state, dep.id);
+      if (!inbound || inbound.status === "revoked" || inbound.status === "revoking") {
+        continue;
+      }
+      console.warn(
+        `[engine] gate "${gate.role}" flagged "${dep.role}" (budget/authority breach) — firing`,
+      );
+      await this.revokeDelegation(state, inbound);
+    }
+    this.updateAgent(state, gate.id, { status: "idle" });
+  }
+
+  /** Compacted payload of an agent's first acquired capability (downstream context). */
+  private nodeData(state: MissionState, agentId: string): unknown {
+    const cap = [...state.capabilities.values()].find(
+      (c) => c.ownerAgentId === agentId && c.status === "acquired",
+    );
+    return cap ? compactSourceData(state.capabilityData.get(cap.id) ?? null) : null;
   }
 
   /**

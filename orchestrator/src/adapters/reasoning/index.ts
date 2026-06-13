@@ -7,7 +7,7 @@
 export {
   StructuredReasoningAdapter,
   ReasoningError,
-  mapOrgPlan,
+  mapOrgGraph,
   mapAgentActions,
   capabilityEndpoint,
   coingeckoEndpoint,

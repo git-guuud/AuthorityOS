@@ -15,19 +15,20 @@ async function main() {
   const budget = "50000000"; // 50 USDC (6dp)
 
   const t0 = Date.now();
-  const plan = await reasoning.planOrg({
+  const graph = await reasoning.planOrg({
     goal: "Research the 2026 NFT gaming market and draft a launch brief.",
     budget,
   });
-  ok(`planOrg → ${plan.specialists.length} specialists in ${Date.now() - t0}ms`);
-  console.log(JSON.stringify(plan, null, 2));
+  ok(`planOrg → ${graph.nodes.length} nodes in ${Date.now() - t0}ms`);
+  console.log(JSON.stringify(graph, null, 2));
 
-  const first = plan.specialists[0];
+  const first = graph.nodes[0];
   if (first) {
     const actions = await reasoning.planAgentActions({
       agentRole: first.role,
       objective: first.objective,
       budget: { allocated: first.budget, spent: "0", remaining: first.budget },
+      capabilities: first.capabilities,
     });
     ok(`planAgentActions for "${first.role}" → ${actions.length} actions`);
     console.log(JSON.stringify(actions, null, 2));

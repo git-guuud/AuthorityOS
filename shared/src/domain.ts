@@ -160,6 +160,73 @@ export interface RootGrantWire {
   accountMetadata?: Array<{ factory: string; factoryData: string }>;
 }
 
+// ─── Org graph (the reasoned institution design) ─────────────────────────────
+//
+// The PIVOT contract. Instead of returning a flat roster, the Manager (Venice)
+// designs an arbitrary org *graph* for any goal: nodes are specialists, edges
+// (`dependsOn`) are data dependencies, and the engine topologically executes
+// whatever graph it returns (validated + bounded). This realizes design.md's
+// thesis — Venice as "an operating system for organizational design."
+
+/**
+ * What an org node may buy via the x402-paywalled Venice gateway. The allowed
+ * set is closed (the engine validator rejects anything else): a node can web-
+ * search, reason, or generate an image — each a real on-chain x402 settle.
+ */
+export type OrgCapability = "web-search" | "reasoning" | "image";
+
+/**
+ * Bounded, data-driven growth: after this node consumes its dependencies and
+ * buys, it may discover it needs help and spawn up to `maxChildren` sub-agents
+ * via REAL ERC-7710 redelegation, each redelegated `perItemBudget`. The hard cap
+ * (and `maxChildren × perItemBudget ≤ node.budget`) keeps a self-growing org from
+ * exploding — enforced by the engine validator.
+ */
+export interface SpawnOnDiscovery {
+  childRole: string;
+  perItemBudget: TokenAmount;
+  maxChildren: number;
+}
+
+/**
+ * One node in a reasoned org graph. `id` is the stable handle edges reference;
+ * `dependsOn` lists the ids whose OUTPUT this node consumes (the DAG edges, fed
+ * to the node as context when it runs). A `gate` node does no work of its own —
+ * it reviews its `dependsOn` outputs and may flag/fire them.
+ */
+export interface OrgNode {
+  /** Stable ref used by edges. */
+  id: string;
+  /** Human label shown in the graph, e.g. "Lead Analyst". */
+  role: string;
+  objective: string;
+  /** Budget cap redelegated to this node (base units of PAYMENT_TOKEN). */
+  budget: TokenAmount;
+  /** Ids whose OUTPUT this node consumes — the DAG edges. */
+  dependsOn: string[];
+  /** What this node may buy via x402. */
+  capabilities: OrgCapability[];
+  /** Optional bounded data-driven growth (see {@link SpawnOnDiscovery}). */
+  spawnOnDiscovery?: SpawnOnDiscovery;
+  /** When true, this node reviews its `dependsOn` outputs and may flag/fire. */
+  gate?: boolean;
+}
+
+/**
+ * The Manager's reasoned institution design for a mission — the whole pivot in
+ * one type. Venice is free to design ANY graph within this schema (flat, deep, a
+ * review loop, discover-then-fan-out); the engine validates it (acyclic, refs
+ * exist, budgets ≤ cap, children bounded, capabilities in the allowed set) and
+ * either executes it or falls back to a deterministic plan.
+ */
+export interface OrgGraph {
+  /** The Manager's design rationale (surfaced in the UI). */
+  summary: string;
+  /** Budget cap the Manager holds (delegated from root); nodes sub-divide it. */
+  managerBudget: TokenAmount;
+  nodes: OrgNode[];
+}
+
 // ─── Capability (acquired via x402) ──────────────────────────────────────────
 
 export type CapabilityStatus = "purchasing" | "acquired" | "failed";

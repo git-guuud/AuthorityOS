@@ -4,11 +4,13 @@ import type {
   Delegation,
   Mission,
   MissionReport,
+  OrgGraph,
   Transaction,
 } from "@authorityos/shared";
 import { Store } from "../store.js";
 import { EventBus } from "../eventBus.js";
 import { createMockPorts } from "../adapters/mock/index.js";
+import { mockTxReceipt } from "../adapters/mock/util.js";
 import { OrchestrationEngine } from "./engine.js";
 import type { Clock, IdGenerator } from "../ports/index.js";
 
@@ -36,6 +38,29 @@ function newMission(overrides: Partial<Mission> = {}): Mission {
   };
 }
 
+/**
+ * A minimal, valid FLAT OrgGraph for tests that isolate one mechanism (budget
+ * ceiling, rogue beat) from the rich default mock graph (which has its own gate
+ * that fires a node). Each node gets 30% of the budget, so up to 3 nodes fit.
+ */
+function flatGraph(
+  budget: string,
+  specs: Array<{ id: string; role: string; dependsOn?: string[] }>,
+): OrgGraph {
+  return {
+    summary: "[test] flat graph",
+    managerBudget: budget,
+    nodes: specs.map((s) => ({
+      id: s.id,
+      role: s.role,
+      objective: `${s.role} objective`,
+      budget: ((BigInt(budget) * 30n) / 100n).toString(),
+      dependsOn: s.dependsOn ?? [],
+      capabilities: ["reasoning"],
+    })),
+  };
+}
+
 function setup() {
   const store = new Store();
   const events = new EventBus();
@@ -52,7 +77,7 @@ function setup() {
 }
 
 describe("OrchestrationEngine (mock ports)", () => {
-  it("runs the full lifecycle: plan → delegate → x402 → redelegate → dissolve", async () => {
+  it("executes the reasoned DAG: plan → delegate → x402 → spawn → gate → dissolve", async () => {
     const { store, engine, log } = setup();
     const mission = newMission();
     store.create(mission);
@@ -66,42 +91,52 @@ describe("OrchestrationEngine (mock ports)", () => {
     const statuses = log
       .filter((e) => e.type === "mission.updated")
       .map((e) => (e.payload as Mission).status);
-    expect(statuses).toEqual([
-      "planning",
-      "executing",
-      "dissolving",
-      "completed",
-    ]);
+    expect(statuses).toEqual(["planning", "executing", "dissolving", "completed"]);
 
-    // Authority tree: root → manager → {Research, Writer}; Research → Trend Specialist.
+    // The reasoned org graph: a Lead Analyst (which spawned 2 Segment Specialists),
+    // a Synthesis Writer (depends on the Lead), a Budget Risk Analyst, and a
+    // Compliance Gate — all under the Manager, under the root Smart Account.
     const roles = snap.agents.map((a) => a.role).sort();
     expect(roles).toEqual(
       [
+        "Budget Risk Analyst",
+        "Compliance Gate",
+        "Lead Analyst",
         "Manager Agent",
-        "Research Agent",
+        "Segment Specialist 1",
+        "Segment Specialist 2",
         "Smart Account",
-        "Trend Specialist",
-        "Writer Agent",
+        "Synthesis Writer",
       ].sort(),
     );
 
-    // One delegation per non-root agent (manager + 2 specialists + 1 sub-agent).
-    expect(snap.delegations).toHaveLength(4);
+    // One delegation per non-root agent: manager + 4 graph nodes + 2 spawned.
+    expect(snap.delegations).toHaveLength(7);
 
-    // The Trend Specialist arrived via ERC-7710 redelegation, not a fresh delegation.
+    // The 2 Segment Specialists arrived via ERC-7710 redelegation (data-driven
+    // growth), not fresh delegations.
     const redelegations = snap.transactions.filter((t) => t.kind === "redelegation");
-    expect(redelegations).toHaveLength(1);
+    expect(redelegations).toHaveLength(2);
 
-    // x402 purchase happened and was charged against the Research Agent's budget.
-    const research = snap.agents.find((a) => a.role === "Research Agent")!;
-    expect(research.capabilityIds).toHaveLength(1);
-    expect(BigInt(research.budget.spent)).toBeGreaterThan(0n);
+    // x402 purchase happened and was charged against the Lead Analyst's budget.
+    const lead = snap.agents.find((a) => a.role === "Lead Analyst")!;
+    expect(lead.capabilityIds).toHaveLength(1);
+    expect(BigInt(lead.budget.spent)).toBeGreaterThan(0n);
 
-    // 1 external purchase + 3 inter-agent work-product purchases (one per
-    // specialist, bought by the Manager in the trade phase). All acquired.
-    expect(snap.capabilities).toHaveLength(4);
-    expect(snap.capabilities.every((c) => c.status === "acquired")).toBe(true);
-    expect(snap.capabilities.filter((c) => c.sellerAgentId !== null)).toHaveLength(3);
+    // The Budget Risk Analyst breached its cap (a `failed` capability) — the
+    // Compliance Gate caught it and fired it (organic rogue beat).
+    const risk = snap.agents.find((a) => a.role === "Budget Risk Analyst")!;
+    expect(
+      snap.capabilities.some((c) => c.ownerAgentId === risk.id && c.status === "failed"),
+    ).toBe(true);
+
+    // 1 external buy (Lead) + 4 inter-agent work products (Lead, 2 Segments,
+    // Writer — the fired Risk Analyst is skipped) = 5 acquired; 1 failed.
+    const acquired = snap.capabilities.filter((c) => c.status === "acquired");
+    const failed = snap.capabilities.filter((c) => c.status === "failed");
+    expect(acquired).toHaveLength(5);
+    expect(failed).toHaveLength(1);
+    expect(snap.capabilities.filter((c) => c.sellerAgentId !== null)).toHaveLength(4);
   });
 
   it("relays authority in-flight: delegations go pending→active, txs submitted→confirmed", async () => {
@@ -215,11 +250,13 @@ describe("OrchestrationEngine (mock ports)", () => {
 
   it("enforces the budget ceiling: an over-budget purchase is blocked, not charged", async () => {
     const { store, events, log } = setup();
-    // Reasoning that makes the Research Agent attempt a purchase 1 unit beyond
-    // its delegated budget — the guardrail must reject it.
+    // An isolated single-node graph whose one node (the Buyer) attempts a
+    // purchase 1 unit beyond its delegated budget — the guardrail must reject it.
     const ports = createMockPorts();
+    ports.reasoning.planOrg = ({ budget }) =>
+      Promise.resolve(flatGraph(budget, [{ id: "buyer", role: "Buyer" }]));
     ports.reasoning.planAgentActions = ({ agentRole, budget }) => {
-      if (agentRole === "Research Agent") {
+      if (agentRole === "Buyer") {
         return Promise.resolve([
           {
             type: "buy-capability",
@@ -251,18 +288,17 @@ describe("OrchestrationEngine (mock ports)", () => {
     expect(snap.mission.status).toBe("completed");
 
     // The external capability is recorded as failed, with no payment. (The
-    // trade phase's work-product purchases still happen — they're the Manager's
-    // own spends, unaffected by the blocked external buy.)
+    // trade phase's work-product purchase still happens — the Manager's own spend.)
     const failedCaps = snap.capabilities.filter((c) => c.status === "failed");
     expect(failedCaps).toHaveLength(1);
     const cap = failedCaps[0]!;
     expect(cap.name).toBe("Overpriced Oracle");
     expect(cap.paymentTxId).toBeNull();
 
-    // Nothing was charged against the Research Agent's budget.
-    const research = snap.agents.find((a) => a.role === "Research Agent")!;
-    expect(research.budget.spent).toBe("0");
-    expect(research.capabilityIds).toHaveLength(0);
+    // Nothing was charged against the Buyer's budget.
+    const buyer = snap.agents.find((a) => a.role === "Buyer")!;
+    expect(buyer.budget.spent).toBe("0");
+    expect(buyer.capabilityIds).toHaveLength(0);
 
     // The blocked buy never relayed a payment tx: only the acquired
     // (work-product) purchases carry x402 payment txs.
@@ -279,8 +315,10 @@ describe("OrchestrationEngine (mock ports)", () => {
   it("allows a purchase exactly at the budget ceiling (boundary)", async () => {
     const { store, events } = setup();
     const ports = createMockPorts();
+    ports.reasoning.planOrg = ({ budget }) =>
+      Promise.resolve(flatGraph(budget, [{ id: "buyer", role: "Buyer" }]));
     ports.reasoning.planAgentActions = ({ agentRole, budget }) => {
-      if (agentRole === "Research Agent") {
+      if (agentRole === "Buyer") {
         return Promise.resolve([
           {
             type: "buy-capability",
@@ -309,8 +347,8 @@ describe("OrchestrationEngine (mock ports)", () => {
     const snap = store.snapshot(mission.id)!;
     const cap = snap.capabilities[0]!;
     expect(cap.status).toBe("acquired");
-    const research = snap.agents.find((a) => a.role === "Research Agent")!;
-    expect(research.budget.remaining).toBe("0");
+    const buyer = snap.agents.find((a) => a.role === "Buyer")!;
+    expect(buyer.budget.remaining).toBe("0");
   });
 
   it("synthesizes the mission report from the purchased payloads", async () => {
@@ -392,7 +430,7 @@ describe("OrchestrationEngine (mock ports)", () => {
     expect(input.sources).toHaveLength(acquired.length);
     expect(input.sources[0]!.capabilityId).toBe(acquired[0]!.id);
     expect(input.sources[0]!.name).toBe(acquired[0]!.name);
-    expect(input.sources[0]!.buyerRole).toBe("Research Agent");
+    expect(input.sources[0]!.buyerRole).toBe("Lead Analyst");
     expect(input.sources[0]!.data).toMatchObject({ capability: acquired[0]!.name });
   });
 
@@ -503,7 +541,7 @@ describe("OrchestrationEngine (mock ports)", () => {
     }
   });
 
-  it("trade phase: every specialist sells its findings to the Manager (inter-agent settles)", async () => {
+  it("trade phase: every finished worker sells its findings to the Manager (inter-agent settles)", async () => {
     const { store, engine, log } = setup();
     const mission = newMission();
     store.create(mission);
@@ -512,31 +550,46 @@ describe("OrchestrationEngine (mock ports)", () => {
 
     const snap = store.snapshot(mission.id)!;
     const manager = snap.agents.find((a) => a.kind === "manager")!;
-    const specialists = snap.agents.filter((a) => a.kind === "specialist");
-    expect(specialists).toHaveLength(3); // Research, Writer, Trend Specialist
-
-    // One listing per specialist, each followed by the Manager's purchase.
-    const listed = log.filter((e) => e.type === "product.listed");
-    expect(listed).toHaveLength(3);
-    expect(new Set(listed.map((e) => (e.payload as { agentId: string }).agentId))).toEqual(
-      new Set(specialists.map((s) => s.id)),
+    // The four sellers = the active non-gate workers (the Lead, its two spawned
+    // Segment Specialists, and the Writer). The gate-fired Risk Analyst does NOT
+    // sell, and the Compliance Gate produced no work product.
+    const sellerRoles = [
+      "Lead Analyst",
+      "Segment Specialist 1",
+      "Segment Specialist 2",
+      "Synthesis Writer",
+    ];
+    const sellerIds = new Set(
+      snap.agents.filter((a) => sellerRoles.includes(a.role)).map((a) => a.id),
     );
+    const risk = snap.agents.find((a) => a.role === "Budget Risk Analyst")!;
+    const gate = snap.agents.find((a) => a.role === "Compliance Gate")!;
+
+    // One listing per seller; neither the fired Risk Analyst nor the gate listed.
+    const listed = log.filter((e) => e.type === "product.listed");
+    expect(listed).toHaveLength(4);
+    expect(new Set(listed.map((e) => (e.payload as { agentId: string }).agentId))).toEqual(
+      sellerIds,
+    );
+    const listedIds = new Set(listed.map((e) => (e.payload as { agentId: string }).agentId));
+    expect(listedIds.has(risk.id)).toBe(false);
+    expect(listedIds.has(gate.id)).toBe(false);
 
     // The Manager owns every work product; each carries the SELLER's agent id
     // (the provenance the graph renders as money along the org edge).
     const products = snap.capabilities.filter((c) => c.sellerAgentId !== null);
-    expect(products).toHaveLength(3);
+    expect(products).toHaveLength(4);
     for (const p of products) {
       expect(p.ownerAgentId).toBe(manager.id);
       expect(p.status).toBe("acquired");
       expect(p.price).toBe("100000"); // $0.10 each
       expect(p.paymentTxId).not.toBeNull();
-      expect(specialists.some((s) => s.id === p.sellerAgentId)).toBe(true);
+      expect(sellerIds.has(p.sellerAgentId!)).toBe(true);
     }
 
-    // Buyer-side accounting: the Manager's budget paid for all three.
+    // Buyer-side accounting: the Manager's budget paid for all four.
     const managerAfter = snap.agents.find((a) => a.id === manager.id)!;
-    expect(managerAfter.budget.spent).toBe("300000");
+    expect(managerAfter.budget.spent).toBe("400000");
     expect(new Set(managerAfter.capabilityIds)).toEqual(new Set(products.map((p) => p.id)));
 
     // Ordering: each listing precedes its purchase, and the whole trade phase
@@ -547,10 +600,10 @@ describe("OrchestrationEngine (mock ports)", () => {
         e.type === "capability.acquired" &&
         (e.payload as { sellerAgentId: string | null }).sellerAgentId !== null,
     );
-    expect(acquiredProducts).toHaveLength(3);
+    expect(acquiredProducts).toHaveLength(4);
     expect(acquiredProducts[0]!.seq).toBeGreaterThan(firstListedSeq);
     const synthesizingSeq = log.find((e) => e.type === "report.synthesizing")!.seq;
-    expect(acquiredProducts[2]!.seq).toBeLessThan(synthesizingSeq);
+    expect(acquiredProducts.at(-1)!.seq).toBeLessThan(synthesizingSeq);
   });
 
   it("trade phase: the sold work product carries the seller's findings and purchased data", async () => {
@@ -575,25 +628,23 @@ describe("OrchestrationEngine (mock ports)", () => {
     await engine.runMission(mission);
 
     const snap = store.snapshot(mission.id)!;
-    const research = snap.agents.find((a) => a.role === "Research Agent")!;
-    const researchProduct = snap.capabilities.find(
-      (c) => c.sellerAgentId === research.id,
-    )!;
+    const lead = snap.agents.find((a) => a.role === "Lead Analyst")!;
+    const leadProduct = snap.capabilities.find((c) => c.sellerAgentId === lead.id)!;
 
     // The Manager's purchased work product reaches synthesis as a NARRATIVE
     // source: the seller's findings, but NOT the re-embedded raw payload — that
     // would double-feed the same data. The nested `purchasedSources` is stripped.
-    const source = seen!.sources.find((s) => s.capabilityId === researchProduct.id)!;
+    const source = seen!.sources.find((s) => s.capabilityId === leadProduct.id)!;
     expect(source.buyerRole).toBe("Manager Agent");
     const data = source.data as Record<string, unknown>;
-    expect(data.seller).toBe("Research Agent");
-    expect(data.findings).toContain("Research complete");
+    expect(data.seller).toBe("Lead Analyst");
+    expect(data.findings).toContain("Landscape mapped");
     expect(data).not.toHaveProperty("purchasedSources");
 
-    // The raw external payload is still present exactly once — as the Research
-    // Agent's own direct-purchase source (where the data, and its citation, live).
-    const rawSource = seen!.sources.find((s) => s.capabilityId === research.capabilityIds[0])!;
-    expect(rawSource.buyerRole).toBe("Research Agent");
+    // The raw external payload is still present exactly once — as the Lead
+    // Analyst's own direct-purchase source (where the data, and its citation, live).
+    const rawSource = seen!.sources.find((s) => s.capabilityId === lead.capabilityIds[0])!;
+    expect(rawSource.buyerRole).toBe("Lead Analyst");
     expect(rawSource.data).toMatchObject({ capability: "CoinGecko — top gaming tokens" });
   });
 
@@ -602,12 +653,12 @@ describe("OrchestrationEngine (mock ports)", () => {
     const mission = newMission();
     store.create(mission);
 
-    // Fire the Writer the moment it finishes its work (before the trade phase).
+    // Fire the Synthesis Writer the moment it finishes its work (before trade).
     let fired: Promise<{ ok: boolean }> | undefined;
     events.subscribe((e) => {
       if (
         e.type === "agent.updated" &&
-        e.payload.role === "Writer Agent" &&
+        e.payload.role === "Synthesis Writer" &&
         e.payload.status === "idle" &&
         !fired
       ) {
@@ -622,20 +673,40 @@ describe("OrchestrationEngine (mock ports)", () => {
     const snap = store.snapshot(mission.id)!;
     expect(snap.mission.status).toBe("completed");
 
-    const writer = snap.agents.find((a) => a.role === "Writer Agent")!;
-    // The fired Writer never listed or sold anything; the other two did.
+    const writer = snap.agents.find((a) => a.role === "Synthesis Writer")!;
+    // Neither the fired Writer nor the gate-fired Risk Analyst listed or sold;
+    // the Lead and its two Segment Specialists did.
     const listed = log.filter((e) => e.type === "product.listed");
     expect(listed.some((e) => (e.payload as { agentId: string }).agentId === writer.id)).toBe(
       false,
     );
-    expect(listed).toHaveLength(2);
+    expect(listed).toHaveLength(3);
     expect(snap.capabilities.some((c) => c.sellerAgentId === writer.id)).toBe(false);
     // The mission still shipped its report from the remaining purchased parts.
     expect(snap.report).not.toBeNull();
   });
 
   it("rogue beat (un-fired): the overspend is blocked by the budget-cap caveat and the mission completes", async () => {
-    const { store, engine, log } = setup();
+    const { store, events } = setup();
+    // Isolate the rogue beat from the default graph's own gate: a clean flat
+    // graph whose last worker (Writer) is the rogue.
+    const ports = createMockPorts();
+    ports.reasoning.planOrg = ({ budget }) =>
+      Promise.resolve(
+        flatGraph(budget, [
+          { id: "lead", role: "Lead Analyst" },
+          { id: "writer", role: "Writer", dependsOn: ["lead"] },
+        ]),
+      );
+    const log: AuthorityEvent[] = [];
+    events.subscribe((e) => log.push(e));
+    const engine = new OrchestrationEngine({
+      store,
+      events,
+      ports,
+      clock: fixedClock,
+      ids: countingIds(),
+    });
     const mission = newMission();
     store.create(mission);
 
@@ -646,8 +717,8 @@ describe("OrchestrationEngine (mock ports)", () => {
     const snap = store.snapshot(mission.id)!;
     expect(snap.mission.status).toBe("completed");
 
-    // The rogue is the LAST planned specialist (Writer Agent in the mock plan).
-    const writer = snap.agents.find((a) => a.role === "Writer Agent")!;
+    // The rogue is the last finished worker (Writer in this flat graph).
+    const writer = snap.agents.find((a) => a.role === "Writer")!;
     const failed = snap.capabilities.filter((c) => c.status === "failed");
     expect(failed).toHaveLength(1);
     const overspend = failed[0]!;
@@ -674,7 +745,24 @@ describe("OrchestrationEngine (mock ports)", () => {
   });
 
   it("rogue beat (fired): revocation mid-mission makes even an in-budget buy fail, org continues", async () => {
-    const { store, events, engine, log } = setup();
+    const { store, events } = setup();
+    const ports = createMockPorts();
+    ports.reasoning.planOrg = ({ budget }) =>
+      Promise.resolve(
+        flatGraph(budget, [
+          { id: "lead", role: "Lead Analyst" },
+          { id: "writer", role: "Writer", dependsOn: ["lead"] },
+        ]),
+      );
+    const log: AuthorityEvent[] = [];
+    events.subscribe((e) => log.push(e));
+    const engine = new OrchestrationEngine({
+      store,
+      events,
+      ports,
+      clock: fixedClock,
+      ids: countingIds(),
+    });
     const mission = newMission();
     store.create(mission);
 
@@ -707,7 +795,7 @@ describe("OrchestrationEngine (mock ports)", () => {
     const retry = failed[1]!;
     expect(retry.failure?.code).toBe("authority-revoked");
     // The retry was IN budget — only the discarded grant blocked it.
-    const writer = snap.agents.find((a) => a.role === "Writer Agent")!;
+    const writer = snap.agents.find((a) => a.role === "Writer")!;
     expect(BigInt(retry.price)).toBeLessThanOrEqual(BigInt(writer.budget.remaining));
     expect(retry.failure?.delegationId).toBe(
       snap.delegations.find((d) => d.toAgentId === writer.id)!.id,
@@ -808,5 +896,195 @@ describe("OrchestrationEngine (mock ports)", () => {
       .map((e) => (e.payload as Mission).status);
     expect(statuses).toEqual(["planning", "executing", "dissolving", "completed"]);
     expect(snap.delegations[0]!.status).toBe("revoked");
+  });
+});
+
+describe("OrchestrationEngine — reasoned DAG execution", () => {
+  it("runs nodes in topological order and threads each its dependencies' outputs", async () => {
+    const { store, events } = setup();
+    const ports = createMockPorts();
+    ports.reasoning.planOrg = ({ budget }) =>
+      Promise.resolve(
+        flatGraph(budget, [
+          { id: "a", role: "Upstream" },
+          { id: "b", role: "Downstream", dependsOn: ["a"] },
+        ]),
+      );
+    // Record the order roles are planned in, and the dependency context each got.
+    const calls: Array<{ role: string; deps: Array<{ role: string; summary: string }> }> = [];
+    ports.reasoning.planAgentActions = (input) => {
+      calls.push({
+        role: input.agentRole,
+        deps: (input.dependencies ?? []).map((d) => ({ role: d.role, summary: d.summary })),
+      });
+      return Promise.resolve([
+        { type: "report-done", summary: `${input.agentRole} findings` },
+      ]);
+    };
+    const engine = new OrchestrationEngine({
+      store,
+      events,
+      ports,
+      clock: fixedClock,
+      ids: countingIds(),
+    });
+    const mission = newMission();
+    store.create(mission);
+
+    await engine.runMission(mission);
+
+    const aIdx = calls.findIndex((c) => c.role === "Upstream");
+    const bIdx = calls.findIndex((c) => c.role === "Downstream");
+    // Topological order: the dependency ran (planned) before its dependent.
+    expect(aIdx).toBeGreaterThanOrEqual(0);
+    expect(aIdx).toBeLessThan(bIdx);
+    // The downstream node planned having SEEN the upstream node's output.
+    const downstream = calls[bIdx]!;
+    expect(downstream.deps).toHaveLength(1);
+    expect(downstream.deps[0]).toEqual({ role: "Upstream", summary: "Upstream findings" });
+    // The upstream node had no dependencies.
+    expect(calls[aIdx]!.deps).toEqual([]);
+  });
+
+  it("spawnOnDiscovery grows the graph at runtime via real ERC-7710 redelegation", async () => {
+    const { store, engine } = setup();
+    const mission = newMission();
+    store.create(mission);
+
+    await engine.runMission(mission); // the default mock graph's Lead spawns
+
+    const snap = store.snapshot(mission.id)!;
+    const lead = snap.agents.find((a) => a.role === "Lead Analyst")!;
+    const segments = snap.agents.filter((a) => a.role.startsWith("Segment Specialist"));
+    expect(segments).toHaveLength(2);
+
+    // Each spawned child's inbound delegation is FROM the Lead (a subset of its
+    // own authority), and arrived via a redelegation tx — not a fresh delegation.
+    for (const seg of segments) {
+      const inbound = snap.delegations.find((d) => d.toAgentId === seg.id)!;
+      expect(inbound.fromAgentId).toBe(lead.id);
+    }
+    expect(snap.transactions.filter((t) => t.kind === "redelegation")).toHaveLength(2);
+  });
+
+  it("spawnOnDiscovery is data-driven: spawns min(maxChildren, items it discovered)", async () => {
+    const { store, events } = setup();
+    const ports = createMockPorts();
+    ports.reasoning.planOrg = ({ budget }) =>
+      Promise.resolve({
+        summary: "scout",
+        managerBudget: budget,
+        nodes: [
+          {
+            id: "scout",
+            role: "Scout",
+            objective: "catalog the items",
+            budget: ((BigInt(budget) * 50n) / 100n).toString(),
+            dependsOn: [],
+            capabilities: ["reasoning"],
+            spawnOnDiscovery: {
+              childRole: "Picker",
+              perItemBudget: ((BigInt(budget) * 10n) / 100n).toString(),
+              maxChildren: 4,
+            },
+          },
+        ],
+      });
+    ports.reasoning.planAgentActions = ({ agentRole }) => {
+      if (agentRole === "Scout") {
+        return Promise.resolve([
+          { type: "buy-capability", name: "Catalog", endpoint: "https://x402.mock/catalog", price: "1000" },
+          { type: "report-done", summary: "found items" },
+        ]);
+      }
+      return Promise.resolve([{ type: "report-done", summary: `${agentRole} done` }]);
+    };
+    // The bought payload carries 3 items → the Scout discovers 3 (< maxChildren 4).
+    ports.payment.purchaseCapability = ({ maxPrice }) =>
+      Promise.resolve({
+        price: maxPrice,
+        tx: mockTxReceipt("x402-payment"),
+        data: { items: [{ id: 1 }, { id: 2 }, { id: 3 }] },
+      });
+    const engine = new OrchestrationEngine({
+      store,
+      events,
+      ports,
+      clock: fixedClock,
+      ids: countingIds(),
+    });
+    const mission = newMission();
+    store.create(mission);
+
+    await engine.runMission(mission);
+
+    const snap = store.snapshot(mission.id)!;
+    const pickers = snap.agents.filter((a) => a.role.startsWith("Picker"));
+    expect(pickers).toHaveLength(3); // min(maxChildren=4, discovered=3)
+  });
+
+  it("a gate node reviews its dependency and fires it for a budget breach (organic rogue beat)", async () => {
+    const { store, engine, log } = setup();
+    const mission = newMission();
+    store.create(mission);
+
+    await engine.runMission(mission); // default graph: Compliance Gate watches Risk Analyst
+
+    const snap = store.snapshot(mission.id)!;
+    const risk = snap.agents.find((a) => a.role === "Budget Risk Analyst")!;
+    const riskDelegation = snap.delegations.find((d) => d.toAgentId === risk.id)!;
+
+    // The Risk Analyst breached its cap (a `failed` capability)...
+    expect(
+      snap.capabilities.some((c) => c.ownerAgentId === risk.id && c.status === "failed"),
+    ).toBe(true);
+    // ...and the gate fired it MID-mission — its revocation landed before report
+    // synthesis (organic, not the end-of-run dissolution).
+    const revoked = log.find(
+      (e) =>
+        e.type === "delegation.revoked" &&
+        (e.payload as { delegationId: string }).delegationId === riskDelegation.id,
+    )!;
+    const synthSeq = log.find((e) => e.type === "report.synthesizing")?.seq ?? Number.MAX_SAFE_INTEGER;
+    expect(revoked.seq).toBeLessThan(synthSeq);
+    // The rest of the institution still finished and shipped the artifact.
+    expect(snap.report).not.toBeNull();
+    expect(snap.mission.status).toBe("completed");
+  });
+
+  it("falls back to a deterministic plan when planOrg returns an unexecutable graph", async () => {
+    const { store, events } = setup();
+    const ports = createMockPorts();
+    // A deliberately broken graph from a misbehaving brain: a dependency cycle.
+    ports.reasoning.planOrg = ({ budget }) =>
+      Promise.resolve(
+        flatGraph(budget, [
+          { id: "a", role: "A", dependsOn: ["b"] },
+          { id: "b", role: "B", dependsOn: ["a"] },
+        ]),
+      );
+    const engine = new OrchestrationEngine({
+      store,
+      events,
+      ports,
+      clock: fixedClock,
+      ids: countingIds(),
+    });
+    const mission = newMission();
+    store.create(mission);
+
+    await engine.runMission(mission);
+
+    const snap = store.snapshot(mission.id)!;
+    // The mission still completes — on the fallback graph, not the broken cycle.
+    expect(snap.mission.status).toBe("completed");
+    const roles = snap.agents.map((a) => a.role);
+    expect(roles).toContain("Research Lead");
+    expect(roles).toContain("Brief Writer");
+    expect(roles).not.toContain("A");
+    expect(roles).not.toContain("B");
+    // Crash insurance worked end-to-end: it delegated, produced a report, dissolved.
+    expect(snap.report).not.toBeNull();
+    expect(snap.delegations.every((d) => d.status === "revoked")).toBe(true);
   });
 });

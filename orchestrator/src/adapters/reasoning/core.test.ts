@@ -5,7 +5,7 @@ import {
   StructuredReasoningAdapter,
   compactSourceData,
   mapAgentActions,
-  mapOrgPlan,
+  mapOrgGraph,
   mapReport,
   type CompleteArgs,
   type StructuredLLM,
@@ -21,9 +21,9 @@ function budget(allocated: string, spent = "0"): Budget {
   };
 }
 
-describe("mapOrgPlan", () => {
-  it("computes specialist budgets from shares; manager holds the full cap", () => {
-    const plan = mapOrgPlan(
+describe("mapOrgGraph", () => {
+  it("maps specialists onto graph nodes; manager holds the full cap; budgets from shares", () => {
+    const graph = mapOrgGraph(
       {
         summary: "Two specialists.",
         specialists: [
@@ -34,16 +34,36 @@ describe("mapOrgPlan", () => {
       MISSION_BUDGET,
     );
 
-    expect(plan.summary).toBe("Two specialists.");
-    expect(plan.managerBudget).toBe(MISSION_BUDGET);
-    expect(plan.specialists.map((s) => [s.role, s.budget])).toEqual([
+    expect(graph.summary).toBe("Two specialists.");
+    expect(graph.managerBudget).toBe(MISSION_BUDGET);
+    expect(graph.nodes.map((n) => [n.role, n.budget])).toEqual([
       ["Research Agent", "30000000"], // 60%
       ["Writer Agent", "10000000"], //   20%
     ]);
+    // Each specialist becomes a valid flat node: a stable slug id, no deps, a
+    // default capability (the live brain's graph is flat until Task C).
+    expect(graph.nodes.map((n) => n.id)).toEqual(["research-agent", "writer-agent"]);
+    expect(graph.nodes.every((n) => n.dependsOn.length === 0)).toBe(true);
+    expect(graph.nodes.every((n) => n.capabilities.length > 0)).toBe(true);
+  });
+
+  it("keeps node ids unique even when roles collide", () => {
+    const graph = mapOrgGraph(
+      {
+        summary: "Same role twice.",
+        specialists: [
+          { role: "Analyst", objective: "a", budgetShare: 0.3 },
+          { role: "Analyst", objective: "b", budgetShare: 0.3 },
+        ],
+      },
+      MISSION_BUDGET,
+    );
+    const ids = graph.nodes.map((n) => n.id);
+    expect(new Set(ids).size).toBe(ids.length); // all unique — edges need that
   });
 
   it("normalizes shares that sum past 1 so the manager never over-delegates", () => {
-    const plan = mapOrgPlan(
+    const graph = mapOrgGraph(
       {
         summary: "Greedy shares.",
         specialists: [
@@ -54,14 +74,14 @@ describe("mapOrgPlan", () => {
       MISSION_BUDGET,
     );
 
-    const total = plan.specialists.reduce((s, x) => s + BigInt(x.budget), 0n);
+    const total = graph.nodes.reduce((s, x) => s + BigInt(x.budget), 0n);
     expect(total).toBeLessThanOrEqual(BigInt(MISSION_BUDGET));
     // Each gets 0.8/1.6 = 50% → 25_000_000.
-    expect(plan.specialists.map((s) => s.budget)).toEqual(["25000000", "25000000"]);
+    expect(graph.nodes.map((n) => n.budget)).toEqual(["25000000", "25000000"]);
   });
 
   it("clamps out-of-range and non-numeric shares to [0, 1]", () => {
-    const plan = mapOrgPlan(
+    const graph = mapOrgGraph(
       {
         summary: "Weird shares.",
         specialists: [
@@ -72,17 +92,17 @@ describe("mapOrgPlan", () => {
       MISSION_BUDGET,
     );
     // total clamped = 0 + 1 = 1, no normalization.
-    expect(plan.specialists.map((s) => s.budget)).toEqual(["0", "50000000"]);
+    expect(graph.nodes.map((n) => n.budget)).toEqual(["0", "50000000"]);
   });
 
   it("rejects malformed plans", () => {
-    expect(() => mapOrgPlan(null, MISSION_BUDGET)).toThrow(ReasoningError);
-    expect(() => mapOrgPlan({ specialists: [] }, MISSION_BUDGET)).toThrow(/summary/);
+    expect(() => mapOrgGraph(null, MISSION_BUDGET)).toThrow(ReasoningError);
+    expect(() => mapOrgGraph({ specialists: [] }, MISSION_BUDGET)).toThrow(/summary/);
     expect(() =>
-      mapOrgPlan({ summary: "ok", specialists: [] }, MISSION_BUDGET),
+      mapOrgGraph({ summary: "ok", specialists: [] }, MISSION_BUDGET),
     ).toThrow(/non-empty/);
     expect(() =>
-      mapOrgPlan(
+      mapOrgGraph(
         { summary: "ok", specialists: [{ role: "A", budgetShare: 0.5 }] },
         MISSION_BUDGET,
       ),
@@ -438,18 +458,47 @@ describe("StructuredReasoningAdapter (fake LLM — no network)", () => {
     });
     const adapter = new StructuredReasoningAdapter(llm);
 
-    const plan = await adapter.planOrg({ goal: "Launch brief", budget: MISSION_BUDGET });
+    const graph = await adapter.planOrg({ goal: "Launch brief", budget: MISSION_BUDGET });
 
-    expect(plan.managerBudget).toBe(MISSION_BUDGET);
-    expect(plan.specialists[0]).toEqual({
+    expect(graph.managerBudget).toBe(MISSION_BUDGET);
+    expect(graph.nodes[0]).toEqual({
+      id: "research-agent",
       role: "Research Agent",
       objective: "gather",
       budget: "30000000",
+      dependsOn: [],
+      capabilities: ["reasoning"],
     });
     // The goal + budget are actually handed to the LLM (reasoning is real).
     expect(calls[0]!.schemaName).toBe("org_plan");
     expect(calls[0]!.user).toContain("Launch brief");
     expect(calls[0]!.user).toContain(MISSION_BUDGET);
+  });
+
+  it("planAgentActions threads upstream dependency findings into the prompt", async () => {
+    const { llm, calls } = fakeLLM({
+      agent_actions: { actions: [{ type: "report-done", summary: "ok" }] },
+    });
+    const adapter = new StructuredReasoningAdapter(llm);
+
+    await adapter.planAgentActions({
+      agentRole: "Synthesis Writer",
+      objective: "draft the brief",
+      budget: budget("20000000"),
+      dependencies: [
+        {
+          role: "Lead Analyst",
+          objective: "map the landscape",
+          summary: "Gaming tokens lead on 7d momentum.",
+        },
+      ],
+    });
+
+    const prompt = calls[0]!.user;
+    // The downstream agent plans having SEEN its dependency's findings.
+    expect(prompt).toContain("Upstream findings you can build on");
+    expect(prompt).toContain("Lead Analyst");
+    expect(prompt).toContain("Gaming tokens lead on 7d momentum.");
   });
 
   it("planAgentActions maps the model's action list onto the port type", async () => {

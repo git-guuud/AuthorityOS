@@ -21,10 +21,9 @@
  * it's handed and expects a 402 challenge. See {@link capabilityEndpoint}.
  */
 
-import type { TokenAmount } from "@authorityos/shared";
+import type { OrgGraph, OrgNode, TokenAmount } from "@authorityos/shared";
 import type {
   AgentAction,
-  OrgPlan,
   PlanAgentActionsInput,
   PlanOrgInput,
   ReasoningPort,
@@ -563,13 +562,29 @@ interface RawOrgPlan {
   specialists: RawSpecialist[];
 }
 
+/** Stable, unique node id from a role label (the engine's graph edges need ids). */
+function slugify(role: string, fallback: string): string {
+  const slug = role
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-|-$/g, "");
+  return slug.length > 0 ? slug : fallback;
+}
+
 /**
- * Map an LLM's org plan onto {@link OrgPlan}. The Manager holds the full mission
- * budget (it sub-allocates below). Specialist budgets are computed from their
- * shares; if shares sum to > 1 they're normalized so the Manager never
+ * Map an LLM's org plan onto an {@link OrgGraph}. The Manager holds the full
+ * mission budget (it sub-allocates below). Specialist budgets are computed from
+ * their shares; if shares sum to > 1 they're normalized so the Manager never
  * sub-delegates more authority than it holds.
+ *
+ * NOTE (pivot staging): this maps the current flat ORG_PLAN_SCHEMA onto a FLAT
+ * graph (each specialist a node with no `dependsOn`/`spawnOnDiscovery`/`gate`) —
+ * a valid graph the engine executes as a fan-out. Teaching the live brain to
+ * design true dependency/growth/gate graphs (a richer schema + prompt) is the
+ * next task; the mock adapter already emits the full reasoned DAG. Either way the
+ * engine validates the graph and falls back if it's unexecutable.
  */
-export function mapOrgPlan(raw: unknown, missionBudget: TokenAmount): OrgPlan {
+export function mapOrgGraph(raw: unknown, missionBudget: TokenAmount): OrgGraph {
   if (!raw || typeof raw !== "object") {
     throw new ReasoningError("org plan: expected an object");
   }
@@ -592,15 +607,22 @@ export function mapOrgPlan(raw: unknown, missionBudget: TokenAmount): OrgPlan {
   const total = clamped.reduce((sum, s) => sum + s.share, 0);
   const scale = total > 1 ? 1 / total : 1;
 
-  return {
-    summary,
-    managerBudget: missionBudget,
-    specialists: clamped.map((s) => ({
+  const usedIds = new Set<string>();
+  const nodes: OrgNode[] = clamped.map((s, i) => {
+    let id = slugify(s.role, `node-${i}`);
+    while (usedIds.has(id)) id = `${id}-${i}`; // keep ids unique (edges need them)
+    usedIds.add(id);
+    return {
+      id,
       role: s.role,
       objective: s.objective,
       budget: applyShare(missionBudget, s.share * scale),
-    })),
-  };
+      dependsOn: [],
+      capabilities: ["reasoning"],
+    };
+  });
+
+  return { summary, managerBudget: missionBudget, nodes };
 }
 
 interface RawAgentBudget {
@@ -926,14 +948,14 @@ export class StructuredReasoningAdapter implements ReasoningPort {
     this.capabilitiesBaseUrl = opts.capabilitiesBaseUrl ?? defaultCapabilitiesBaseUrl();
   }
 
-  async planOrg({ goal, budget }: PlanOrgInput): Promise<OrgPlan> {
+  async planOrg({ goal, budget }: PlanOrgInput): Promise<OrgGraph> {
     const raw = await this.llm.complete({
       system: ORG_SYSTEM,
       user: `Mission goal: ${goal}\nMission budget (opaque units): ${budget}\nDesign the org.`,
       schema: ORG_PLAN_SCHEMA,
       schemaName: "org_plan",
     });
-    return mapOrgPlan(raw, budget);
+    return mapOrgGraph(raw, budget);
   }
 
   async planAgentActions({
@@ -941,13 +963,25 @@ export class StructuredReasoningAdapter implements ReasoningPort {
     objective,
     budget,
     missionGoal,
+    dependencies,
   }: PlanAgentActionsInput): Promise<AgentAction[]> {
+    // Thread upstream dependencies' findings in as context — so a downstream
+    // agent plans having SEEN what it depends on, not blind.
+    const upstream =
+      dependencies && dependencies.length > 0
+        ? "\nUpstream findings you can build on:\n" +
+          dependencies
+            .map((d) => `- ${d.role} (${d.objective}): ${d.summary}`)
+            .join("\n") +
+          "\n"
+        : "";
     const raw = await this.llm.complete({
       system: ACTIONS_SYSTEM,
       user:
         (missionGoal ? `Overall mission: ${missionGoal}\n` : "") +
         `You are the "${agentRole}".\nYour objective: ${objective}\n` +
         `Your delegated budget (opaque units): ${budget.allocated}\n` +
+        upstream +
         "Decide your actions — buy data that directly answers the mission, not generic top markets.",
       schema: AGENT_ACTIONS_SCHEMA,
       schemaName: "agent_actions",

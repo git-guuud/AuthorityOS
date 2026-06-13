@@ -122,13 +122,16 @@ describe("VeniceLLM (fake fetch — no network)", () => {
     });
     const adapter = new VeniceReasoningAdapter(new VeniceLLM({ ...OPTS, fetchImpl }));
 
-    const plan = await adapter.planOrg({ goal: "g", budget: "40000000" });
+    const graph = await adapter.planOrg({ goal: "g", budget: "40000000" });
 
-    expect(plan.summary).toBe("Venice-designed org.");
-    expect(plan.specialists[0]).toEqual({
+    expect(graph.summary).toBe("Venice-designed org.");
+    expect(graph.nodes[0]).toEqual({
+      id: "research-agent",
       role: "Research Agent",
       objective: "gather",
       budget: "20000000", // 50% of 40 USDC
+      dependsOn: [],
+      capabilities: ["reasoning"],
     });
   });
 });

@@ -2,8 +2,10 @@
  * ReasoningPort — the Venice-driven "operating system for organizational design".
  *
  * Three responsibilities, mirroring the demo flow:
- *   1. planOrg        — given (goal, budget), design the institution: which
- *                       specialists to create and how to split the budget.
+ *   1. planOrg        — given (goal, budget), design the institution as an
+ *                       arbitrary org GRAPH: nodes (specialists) with data
+ *                       dependencies, bounded data-driven growth, and review
+ *                       gates. The engine executes whatever graph it returns.
  *   2. planAgentActions — given a single agent's subtask, decide its next moves
  *                       (do work / buy a capability / spawn a sub-agent / done).
  *   3. synthesizeReport — after the purchases complete, write the mission's
@@ -14,24 +16,12 @@
  * schema. The mock adapter returns a deterministic, demo-friendly plan.
  */
 
-import type { Budget, TokenAmount } from "@authorityos/shared";
-
-export interface SpecialistSpec {
-  /** Human label shown in the graph, e.g. "Research Agent". */
-  role: string;
-  /** What this specialist is responsible for. */
-  objective: string;
-  /** Budget the manager allocates to this specialist. */
-  budget: TokenAmount;
-}
-
-export interface OrgPlan {
-  /** Manager's reasoning summary (surfaced in the UI later). */
-  summary: string;
-  /** Budget cap the manager holds (delegated from root). */
-  managerBudget: TokenAmount;
-  specialists: SpecialistSpec[];
-}
+import type {
+  Budget,
+  OrgCapability,
+  OrgGraph,
+  TokenAmount,
+} from "@authorityos/shared";
 
 export interface PlanOrgInput {
   goal: string;
@@ -57,6 +47,23 @@ export type AgentAction =
     }
   | { type: "report-done"; summary: string };
 
+/**
+ * The output of one upstream dependency, threaded to a node as context when it
+ * runs. This is what makes the DAG real: a downstream agent decides its actions
+ * having SEEN what its `dependsOn` agents produced (their findings + the data
+ * they bought), rather than planning blind.
+ */
+export interface DependencyOutput {
+  /** The upstream node's role, e.g. "Lead Analyst". */
+  role: string;
+  /** What the upstream node was responsible for. */
+  objective: string;
+  /** Its closing findings/summary. */
+  summary: string;
+  /** The (compacted) payload it produced/bought, so this node can build on it. */
+  data?: unknown;
+}
+
 export interface PlanAgentActionsInput {
   agentRole: string;
   objective: string;
@@ -67,6 +74,16 @@ export interface PlanAgentActionsInput {
    * than generic top markets. Optional for back-compat with callers/mocks.
    */
   missionGoal?: string;
+  /**
+   * The capabilities this node's OrgNode declared it may buy via x402 — the
+   * allowed set for this agent. Advisory context for the brain.
+   */
+  capabilities?: OrgCapability[];
+  /**
+   * Outputs of this node's upstream dependencies (its `dependsOn`), so the agent
+   * plans with that context in hand. Empty for a node with no dependencies.
+   */
+  dependencies?: DependencyOutput[];
 }
 
 /**
@@ -103,8 +120,8 @@ export interface SynthesizedReport {
 }
 
 export interface ReasoningPort {
-  /** Manager Agent designs the institution for a mission. */
-  planOrg(input: PlanOrgInput): Promise<OrgPlan>;
+  /** Manager Agent designs the institution for a mission, as a reasoned graph. */
+  planOrg(input: PlanOrgInput): Promise<OrgGraph>;
   /** A specialist decides its next actions, in order. */
   planAgentActions(input: PlanAgentActionsInput): Promise<AgentAction[]>;
   /** The Manager writes the mission's report from the purchased payloads. */
