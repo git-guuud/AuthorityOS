@@ -2,11 +2,12 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { AddressInfo } from "node:net";
 import type { Server } from "node:http";
 import { createCapabilityApp } from "./app.js";
-import { CoinGeckoProxy, PROXY_DATASETS } from "./live.js";
+import { VeniceGateway, VENICE_CAPABILITIES } from "./venice.js";
 
-/** A CoinGecko proxy whose fetch never hits the network (every test stops at the 402). */
-function offlineProxy(): CoinGeckoProxy {
-  return new CoinGeckoProxy({
+/** A Venice gateway whose fetch never hits the network (every test stops at the 402). */
+function offlineGateway(): VeniceGateway {
+  return new VeniceGateway({
+    apiKey: "test-key-never-used",
     fetchImpl: (async () => {
       throw new Error("no network in tests");
     }) as typeof fetch,
@@ -63,10 +64,10 @@ beforeAll(async () => {
     facilitatorUrl: "https://x402.org/facilitator",
     network: NETWORK,
     facilitatorClient: stubFacilitator,
-    // Live-upstream fetches never run in these tests (every request stops at
-    // the 402 challenge), but inject a failing fetch so an accidental paid
-    // path can't silently hit the real internet from the suite.
-    proxy: offlineProxy(),
+    // Live Venice calls never run in these tests (every request stops at the 402
+    // challenge), but inject a failing fetch so an accidental paid path can't
+    // silently hit the real Venice API from the suite.
+    gateway: offlineGateway(),
   });
   await new Promise<void>((resolve) => {
     server = app.listen(0, resolve);
@@ -96,28 +97,30 @@ function decodeChallenge(res: Response): {
   return JSON.parse(Buffer.from(header, "base64").toString("utf8"));
 }
 
-describe("proxy discovery (unpaywalled)", () => {
-  it("GET /capabilities wraps the proxy as a one-entry catalog with price + network", async () => {
+describe("gateway discovery (unpaywalled)", () => {
+  it("GET /capabilities is a 3-entry Venice catalog with prices + network", async () => {
     const res = await fetch(`${base}/capabilities`);
     expect(res.status).toBe(200);
     const catalog = (await res.json()) as Array<Record<string, unknown>>;
-    expect(catalog).toHaveLength(1);
-    expect(catalog[0]).toMatchObject({
-      id: "coingecko",
-      provider: "CoinGecko",
-      network: NETWORK,
-      payTo: PAYTO,
-      priceUsd: "$0.05",
-    });
-    expect(String(catalog[0]!.route)).toBe("/coingecko/*");
+    expect(catalog).toHaveLength(3);
+    expect(catalog.map((c) => c.id).sort()).toEqual([
+      "venice-image",
+      "venice-reasoning",
+      "venice-web-search",
+    ]);
+    for (const entry of catalog) {
+      expect(entry).toMatchObject({ provider: "Venice", network: NETWORK, payTo: PAYTO });
+      expect(String(entry.route)).toMatch(/^\/venice\//);
+      expect(String(entry.priceUsd)).toMatch(/^\$/);
+    }
   });
 
-  it("GET /coingecko returns the dataset menu", async () => {
-    const res = await fetch(`${base}/coingecko`);
+  it("GET /venice returns the gateway menu (the three capabilities)", async () => {
+    const res = await fetch(`${base}/venice`);
     expect(res.status).toBe(200);
-    const menu = (await res.json()) as { datasets: unknown[]; priceUsd: string };
-    expect(menu.datasets).toHaveLength(PROXY_DATASETS.length);
-    expect(menu.priceUsd).toBe("$0.05");
+    const menu = (await res.json()) as { provider: string; capabilities: unknown[] };
+    expect(menu.provider).toBe("Venice");
+    expect(menu.capabilities).toHaveLength(VENICE_CAPABILITIES.length);
   });
 
   it("GET /health reports the service + network", async () => {
@@ -128,23 +131,31 @@ describe("proxy discovery (unpaywalled)", () => {
 });
 
 describe("x402 paywall — 402 challenge (no payment header)", () => {
-  it("any /coingecko/* path → 402 with exact-scheme USDC requirements priced $0.05 (50000)", async () => {
-    const res = await fetch(`${base}/coingecko/coins/markets?vs_currency=usd`);
-    expect(res.status).toBe(402);
-    const { x402Version, accepts } = decodeChallenge(res);
-    expect(x402Version).toBe(2);
-    expect(accepts).toHaveLength(1);
-    expect(accepts[0]).toMatchObject({
-      scheme: "exact",
-      network: NETWORK,
-      amount: "50000", // $0.05 in USDC 6dp
-      asset: USDC, // resolved to our configured Base Sepolia USDC
-      payTo: PAYTO,
-    });
-  });
+  /** $-price → USDC base units (6dp), e.g. "$0.05" → "50000". */
+  function expectedAmount(priceUsd: string): string {
+    return String(Math.round(Number(priceUsd.replace("$", "")) * 1_000_000));
+  }
+
+  it.each(VENICE_CAPABILITIES.map((c) => [c.kind, c.route, c.priceUsd] as const))(
+    "%s route → 402 with exact-scheme USDC requirements at %s (%s)",
+    async (_kind, route, priceUsd) => {
+      const res = await fetch(`${base}${route}?prompt=hello`);
+      expect(res.status).toBe(402);
+      const { x402Version, accepts } = decodeChallenge(res);
+      expect(x402Version).toBe(2);
+      expect(accepts).toHaveLength(1);
+      expect(accepts[0]).toMatchObject({
+        scheme: "exact",
+        network: NETWORK,
+        amount: expectedAmount(priceUsd),
+        asset: USDC,
+        payTo: PAYTO,
+      });
+    },
+  );
 
   it("advertises Option A delegated payment (erc7710 + facilitator addresses)", async () => {
-    const res = await fetch(`${base}/coingecko/global`);
+    const res = await fetch(`${base}/venice/reasoning?prompt=hello`);
     const { accepts } = decodeChallenge(res);
     // The buyer must pay by redeeming an ERC-7710 delegation, not from its own
     // balance — this is what makes every spend a real delegated, budget-capped one.
@@ -152,15 +163,8 @@ describe("x402 paywall — 402 challenge (no payment header)", () => {
     expect(accepts[0]?.extra?.facilitatorAddresses).toContain(FACILITATOR_ADDR);
   });
 
-  it("paywalls a different dataset path at the same flat price + payTo", async () => {
-    const res = await fetch(`${base}/coingecko/search/trending`);
-    expect(res.status).toBe(402);
-    const { accepts } = decodeChallenge(res);
-    expect(accepts[0]).toMatchObject({ amount: "50000", asset: USDC, payTo: PAYTO });
-  });
-
-  it("does not leak the resource body before payment", async () => {
-    const res = await fetch(`${base}/coingecko/coins/markets`);
+  it("does not leak the Venice output before payment", async () => {
+    const res = await fetch(`${base}/venice/reasoning?prompt=hello`);
     const body = (await res.json()) as Record<string, unknown>;
     expect(body.data).toBeUndefined();
     expect(body.provider).toBeUndefined();
@@ -168,8 +172,8 @@ describe("x402 paywall — 402 challenge (no payment header)", () => {
 });
 
 describe("unknown routes", () => {
-  it("a path outside the proxy is a plain 404 (not paywalled)", async () => {
-    const res = await fetch(`${base}/not-the-proxy`);
+  it("a path outside the gateway is a plain 404 (not paywalled)", async () => {
+    const res = await fetch(`${base}/not-the-gateway`);
     expect(res.status).toBe(404);
     expect(res.headers.get("payment-required")).toBeNull();
   });
@@ -227,7 +231,7 @@ describe("agent work-product marketplace", () => {
       facilitatorUrl: "https://x402.org/facilitator",
       network: NETWORK,
       facilitatorClient: settlingFacilitator,
-      proxy: offlineProxy(),
+      gateway: offlineGateway(),
     });
     await new Promise<void>((resolve) => {
       marketServer = app.listen(0, resolve);

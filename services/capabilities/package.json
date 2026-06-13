@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Real x402-paywalled capability services agents buy mid-mission (Day 5 seller).",
+  "description": "Real x402-paywalled Venice AI gateway (web-search / reasoning / image) agents buy mid-mission.",
   "scripts": {
     "dev": "tsx watch src/index.ts",
     "build": "tsc -p tsconfig.json",

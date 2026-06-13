@@ -15,8 +15,8 @@ the chain, and the agents themselves never hold a cent. The whole thing renders 
 > services without ever custodying your funds — every spend provable and bounded by
 > the chain itself, not by trusting the agent's code._ The on-chain authority and
 > payment mechanics are **real**, and so is the work product: the seller is a
-> metered **x402-gated proxy in front of CoinGecko's live API** — the buying agent
-> picks the dataset and pays per call — see [What's real vs. what's mocked](#whats-real-vs-whats-mocked).
+> metered **x402-gated gateway in front of Venice AI** — agents pay per call for
+> web-search, reasoning, and image generation — see [What's real vs. what's mocked](#whats-real-vs-whats-mocked).
 
 See [`design.md`](./design.md) for the original vision and [`STATUS.md`](./STATUS.md)
 for the detailed build log.
@@ -170,8 +170,8 @@ on the paying node; anything still mocked shows a clear "mocked" badge.
 - **`orchestrator/`** — authoritative state, event bus, SSE stream, the agent loop, and
   four swappable **ports** (reasoning / identity / delegation / payment), each mock by
   default and real behind its `*_PROVIDER=real` flag.
-- **`services/capabilities/`** — the real x402 seller: a metered CoinGecko proxy
-  (`GET /coingecko/*`) gated behind a genuine HTTP-402 paywall priced in USDC on Base Sepolia.
+- **`services/capabilities/`** — the real x402 seller: a metered **Venice AI gateway**
+  (`GET /venice/{reasoning,web-search,image}`) gated behind a genuine HTTP-402 paywall priced in USDC on Base Sepolia.
 - **`web/`** — connect wallet, request the ERC-7715 grant, launch a mission, and watch
   the authority graph form, spend, and dissolve in real time.
 
@@ -270,14 +270,14 @@ Per the project's discipline, the line is drawn explicitly:
   parent-chaining, the off-chain revocation teardown, the EIP-7702 agent upgrades, the
   x402 402-challenge + redemption transport, and the facilitator-settled on-chain USDC
   transfer. Venice planning is a real LLM call.
-- **Real (live data):** the capability _work product_ — the seller
-  (`services/capabilities/src/live.ts`) is a metered proxy in front of CoinGecko's
-  public API. The buying agent chooses the dataset (top markets, simple price, a coin's
-  detail/chart, trending, categories, global) and the proxy forwards the call to
-  CoinGecko at request time (path-allowlisted, not an open relay), so a paid request
-  returns numbers that change with the actual market. If CoinGecko fails mid-demo, the
-  proxy serves that path's last good snapshot **explicitly labeled `stale: true`** —
-  never silently fabricated data.
+- **Real (live AI work product):** the seller
+  (`services/capabilities/src/venice.ts`) is a metered x402 gateway in front of
+  **Venice AI**. A paid call buys genuine Venice output — `reasoning` (a written
+  answer), `web-search` (an answer **with cited sources**), or `image` (a generated
+  illustration as a base64 data URL). The on-chain settle is real; the gateway then
+  bridges that paid request to Venice's off-chain inference billing, spending our
+  real Venice credits with our key (which never leaves the server). A failing/hung
+  Venice degrades a paid request to a clear `502` envelope — never fabricated output.
 - **Real (the artifact):** the mission ends with a synthesized **research report** —
   Venice writes it with the actually-purchased capability payloads injected as
   sources, and every section cites the capability ids (→ the x402 settle txs) its

@@ -1,5 +1,5 @@
 import cors from "cors";
-import express, { type Express } from "express";
+import express, { type Express, type Request } from "express";
 import { paymentMiddleware, x402ResourceServer } from "@x402/express";
 import { x402ExactEvmErc7710ServerScheme } from "@metamask/x402";
 import {
@@ -8,13 +8,15 @@ import {
   type RoutesConfig,
 } from "@x402/core/server";
 import {
-  CoinGeckoProxy,
-  DisallowedPathError,
-  PROXY_BASE,
-  PROXY_DATASETS,
-  PROXY_PRICE_USD,
-  type ProxyOptions,
-} from "./live.js";
+  GATEWAY_BASE,
+  VeniceConfigError,
+  VeniceGateway,
+  VenicePromptError,
+  VeniceUpstreamError,
+  VENICE_CAPABILITIES,
+  type ImageOptions,
+  type VeniceGatewayOptions,
+} from "./venice.js";
 import { AgentProductRegistry, ProductValidationError } from "./products.js";
 
 /** CAIP-2 network id, e.g. `eip155:84532`. */
@@ -41,37 +43,55 @@ export interface CapabilityServerConfig {
    */
   facilitatorClient?: FacilitatorClient;
   /**
-   * Pre-built CoinGecko proxy — lets tests inject a fake fetch and the boot
-   * script tune timeouts/key. Defaults to a real proxy from {@link proxyOptions}.
+   * Pre-built Venice gateway — lets tests inject a fake fetch and the boot script
+   * tune models/timeout/key. Defaults to a real gateway from {@link gatewayOptions}.
    */
-  proxy?: CoinGeckoProxy;
-  /** Options for the default proxy when `proxy` isn't given. */
-  proxyOptions?: ProxyOptions;
-  /** Flat per-call price (x402 "$" string). Defaults to {@link PROXY_PRICE_USD}. */
-  proxyPrice?: string;
+  gateway?: VeniceGateway;
+  /** Options for the default gateway when `gateway` isn't given. */
+  gatewayOptions?: VeniceGatewayOptions;
+}
+
+/** Parse per-call image overrides from the query string (bounded to Venice's limits). */
+function readImageOptions(query: Request["query"]): ImageOptions {
+  const dim = (v: unknown): number | undefined => {
+    if (typeof v !== "string") return undefined;
+    const n = Number(v);
+    return Number.isFinite(n) && n > 0 ? Math.min(Math.floor(n), 1280) : undefined;
+  };
+  const fmt = query.format;
+  return {
+    width: dim(query.width),
+    height: dim(query.height),
+    format: fmt === "png" || fmt === "jpeg" || fmt === "webp" ? fmt : undefined,
+  };
+}
+
+/** Read the buyer's prompt from the query string (`prompt` or `q`). */
+function readPrompt(query: Request["query"]): string {
+  if (typeof query.prompt === "string") return query.prompt;
+  if (typeof query.q === "string") return query.q;
+  return "";
 }
 
 /**
- * The x402 CoinGecko proxy seller. A single wildcard route `GET ${PROXY_BASE}/*`
- * is gated by a real x402 paywall (402 challenge → client pays → facilitator
- * verifies + settles → resource is served); the buyer chooses which CoinGecko
- * dataset it pulls by the path it requests. An unpaywalled `GET ${PROXY_BASE}`
- * (and `/capabilities`) lets a buyer discover the menu and price before paying.
+ * The x402 Venice-gateway seller. Each of the three Venice capabilities
+ * (`web-search`, `reasoning`, `image`) is a paywalled `GET ${GATEWAY_BASE}/<kind>`
+ * route: a real x402 paywall (402 challenge → client pays → facilitator verifies
+ * + settles → resource is served). The buyer passes its prompt in the query
+ * string (`?prompt=…`); the handler calls Venice once and returns the output. An
+ * unpaywalled `GET ${GATEWAY_BASE}` (and `/capabilities`) lets a buyer discover
+ * the menu + per-call prices before paying.
  *
- * **Option A — delegated payment (the AuthorityOS thesis).** The route is priced
- * with `assetTransferMethod: "erc7710"`, and the scheme is MetaMask's
- * {@link x402ExactEvmErc7710ServerScheme}. A buyer pays not from its own balance
- * but by *redeeming an ERC-7710 delegation* — the USDC moves from the root
- * MetaMask Smart Account, bounded on-chain by the delegated budget cap. This
- * requires a facilitator that advertises erc7710 support (MetaMask's), not the
- * plain x402.org one.
+ * **Option A — delegated payment (the AuthorityOS thesis).** Each route is priced
+ * with `assetTransferMethod: "erc7710"`, scheme {@link x402ExactEvmErc7710ServerScheme}.
+ * A buyer pays by *redeeming an ERC-7710 delegation* — USDC moves from the root
+ * MetaMask Smart Account, bounded on-chain by the delegated budget cap. Needs a
+ * facilitator advertising erc7710 support (MetaMask's), not the plain x402.org one.
  */
 export function createCapabilityApp(config: CapabilityServerConfig): Express {
   const { payTo, facilitatorUrl, syncFacilitatorOnStart = true } = config;
   const network = config.network as Network;
-  const proxy = config.proxy ?? new CoinGeckoProxy(config.proxyOptions);
-  const proxyPrice = config.proxyPrice ?? PROXY_PRICE_USD;
-  const proxyRoute = `${PROXY_BASE}/*`;
+  const gateway = config.gateway ?? new VeniceGateway(config.gatewayOptions);
 
   const facilitator =
     config.facilitatorClient ?? new HTTPFacilitatorClient({ url: facilitatorUrl });
@@ -80,41 +100,54 @@ export function createCapabilityApp(config: CapabilityServerConfig): Express {
     new x402ExactEvmErc7710ServerScheme(),
   );
 
-  // One paywalled wildcard route for the whole CoinGecko proxy, priced in USD
-  // (settled in USDC via an ERC-7710 delegation redemption — see Option A above).
-  const routes: RoutesConfig = {
-    [`GET ${proxyRoute}`]: {
+  // One paywalled route per Venice capability, each priced in USD (settled in
+  // USDC via an ERC-7710 delegation redemption — see Option A above).
+  const routes: RoutesConfig = {};
+  for (const cap of VENICE_CAPABILITIES) {
+    routes[`GET ${cap.route}`] = {
       accepts: {
         scheme: "exact",
-        price: proxyPrice,
+        price: cap.priceUsd,
         network,
         payTo,
         extra: { assetTransferMethod: "erc7710" },
       },
-      description: `Metered CoinGecko market-data proxy (${proxyPrice}/call).`,
-    },
-  };
+      description: `${cap.name} — Venice ${cap.kind} behind x402 (${cap.priceUsd}/call).`,
+    };
+  }
 
   const app = express();
   app.use(cors({ exposedHeaders: ["PAYMENT-REQUIRED", "PAYMENT-RESPONSE"] }));
 
-  // Public discovery — no paywall — so agents can learn the proxy + its menu.
-  const discovery = {
-    id: "coingecko",
-    name: "CoinGecko Market Data (x402 proxy)",
-    provider: "CoinGecko",
-    route: proxyRoute,
-    priceUsd: proxyPrice,
-    description:
-      "Pay-per-call proxy for CoinGecko's public market-data API. The buyer chooses " +
-      "the dataset by path; every call is one delegated, budget-capped x402 settle.",
+  // Public discovery — no paywall — so agents can learn the gateway + its menu.
+  const catalog = VENICE_CAPABILITIES.map((cap) => ({
+    id: cap.id,
+    name: cap.name,
+    provider: "Venice" as const,
+    kind: cap.kind,
+    route: cap.route,
+    priceUsd: cap.priceUsd,
+    description: cap.description,
+    examplePrompt: cap.examplePrompt,
     network,
     payTo,
-    datasets: PROXY_DATASETS,
+  }));
+  const gatewayMenu = {
+    id: "venice-gateway",
+    name: "Venice AI Gateway (x402)",
+    provider: "Venice",
+    base: GATEWAY_BASE,
+    description:
+      "Pay-per-call x402 gateway in front of Venice AI. The buyer passes a prompt " +
+      "in the query string; every call is one delegated, budget-capped on-chain settle " +
+      "that bridges to Venice's off-chain inference billing.",
+    network,
+    payTo,
+    capabilities: catalog,
   };
-  app.get(PROXY_BASE, (_req, res) => res.json(discovery));
-  // Kept for back-compat discovery: a one-entry catalog wrapping the proxy.
-  app.get("/capabilities", (_req, res) => res.json([discovery]));
+  app.get(GATEWAY_BASE, (_req, res) => res.json(gatewayMenu));
+  // The canonical catalog the brain reads — one entry per Venice capability.
+  app.get("/capabilities", (_req, res) => res.json(catalog));
 
   app.get("/health", (_req, res) => {
     res.json({ ok: true, service: "authorityos-capabilities", network });
@@ -122,7 +155,7 @@ export function createCapabilityApp(config: CapabilityServerConfig): Express {
 
   // ─── Agent work-product marketplace (agent-to-agent x402 economy) ──────────
   // Specialists list their finished work for sale here; a peer agent (typically
-  // the Manager) buys it through the SAME x402 paywall machinery as the proxy
+  // the Manager) buys it through the SAME x402 paywall machinery as the gateway
   // above — but the `payTo` is an address the SELLING AGENT controls, so the
   // on-chain settle moves USDC between agents, along the org chart.
   const products = new AgentProductRegistry();
@@ -177,32 +210,40 @@ export function createCapabilityApp(config: CapabilityServerConfig): Express {
     res.status(201).json({ ...pub, network });
   });
 
-  // Paywall the proxy. The middleware returns 402 with payment requirements when
-  // X-PAYMENT is missing/invalid, and settles on success.
+  // Paywall the Venice routes. The middleware returns 402 with payment
+  // requirements when X-PAYMENT is missing/invalid, and settles on success.
   app.use(paymentMiddleware(routes, resourceServer, undefined, undefined, syncFacilitatorOnStart));
 
-  // The handler runs only after the middleware settled the payment, so a bare
-  // upstream failure here would break a PAID request — the proxy falls back to
-  // that path's last good snapshot (labeled `stale: true`); a disallowed path is
-  // a 400 (the brain only emits allowlisted paths) and an upstream that has NEVER
-  // answered reaches the 502 below.
-  app.get(`${PROXY_BASE}/*`, async (req, res) => {
-    const rawPath = (req.params as Record<string, string>)[0] ?? "";
-    const qIndex = req.originalUrl.indexOf("?");
-    const query = qIndex >= 0 ? req.originalUrl.slice(qIndex + 1) : "";
-    try {
-      res.json(await proxy.fetchDataset(rawPath, query));
-    } catch (err) {
-      if (err instanceof DisallowedPathError) {
-        return res.status(400).json({ error: err.message, path: rawPath });
+  // The handlers run only after the middleware settled the payment. A Venice
+  // failure AFTER a paid request is an inherent pay-then-serve limitation: there
+  // is no useful cache for a unique prompt, so a hung/failing Venice degrades to
+  // a clear 502 envelope (the buyer's `paidRes.ok` is false → a diagnosable
+  // error). A missing/empty prompt is a 400 (the buyer always sends one).
+  for (const cap of VENICE_CAPABILITIES) {
+    app.get(cap.route, async (req, res) => {
+      const prompt = readPrompt(req.query);
+      try {
+        const image = cap.kind === "image" ? readImageOptions(req.query) : undefined;
+        res.json(await gateway.run(cap.kind, prompt, image));
+      } catch (err) {
+        if (err instanceof VenicePromptError) {
+          return res.status(400).json({ error: err.message, capability: cap.id });
+        }
+        const detail =
+          err instanceof VeniceUpstreamError || err instanceof VeniceConfigError
+            ? err.message
+            : err instanceof Error
+              ? err.message
+              : String(err);
+        console.error(`[capabilities] Venice ${cap.kind} failed:`, detail);
+        res.status(502).json({
+          error: `Venice ${cap.kind} upstream failed`,
+          detail,
+          capability: cap.id,
+        });
       }
-      console.error(`[capabilities] CoinGecko proxy failed for ${rawPath} (no cache):`, err);
-      res.status(502).json({
-        error: "CoinGecko upstream unavailable and no cached snapshot exists yet",
-        path: rawPath,
-      });
-    }
-  });
+    });
+  }
 
   return app;
 }
