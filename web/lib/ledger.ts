@@ -234,50 +234,42 @@ export function artifactMarkdown(
   const out: string[] = [];
   out.push(`# ${report.title}`, "", report.summary, "");
 
-  // Cover image: the first image cited anywhere, else any image the mission
-  // bought — so the artifact stays illustrated even if the brain didn't cite one.
-  const citedImages = report.sections.flatMap((s) =>
-    resolveImages(s.sourceCapabilityIds, capabilities, transactions),
-  );
-  const cover = citedImages[0] ?? missionImages(capabilities, transactions)[0] ?? null;
-  if (cover) {
-    out.push(`![${cover.name}](${cover.url})`, "");
-    if (cover.tx?.explorerUrl && cover.tx.hash) {
-      out.push(`*${cover.name} — [settle tx](${cover.tx.explorerUrl})*`, "");
-    }
-  }
-
-  for (const section of report.sections) {
-    out.push(`## ${section.heading}`, "", section.body, "");
-    // Per-section visuals — cited images other than the one used as the cover.
-    for (const img of resolveImages(
-      section.sourceCapabilityIds,
-      capabilities,
-      transactions,
-    )) {
-      if (cover && img.id === cover.id) continue;
-      out.push(`![${img.name}](${img.url})`, "");
-    }
-    const sources = resolveSources(
-      section.sourceCapabilityIds,
-      capabilities,
-      agents,
-      transactions,
+  // Walk the deliverable's blocks in order: a `text` block is a section/caption,
+  // an `image` block renders the generated picture it cites. Each block's `cites`
+  // resolve to the x402 settles that bought the data — kept inline as links.
+  const sourcesLine = (cites: string[] | undefined): void => {
+    const sources = resolveSources(cites ?? [], capabilities, agents, transactions);
+    if (sources.length === 0) return;
+    out.push(
+      "Sources: " +
+        sources
+          .map((s) => {
+            const link =
+              s.tx?.explorerUrl && s.tx.hash ? ` ([settle tx](${s.tx.explorerUrl}))` : "";
+            return `${s.name}${link}`;
+          })
+          .join(" · "),
+      "",
     );
-    if (sources.length > 0) {
-      out.push(
-        "Sources: " +
-          sources
-            .map((s) => {
-              const link =
-                s.tx?.explorerUrl && s.tx.hash
-                  ? ` ([settle tx](${s.tx.explorerUrl}))`
-                  : "";
-              return `${s.name}${link}`;
-            })
-            .join(" · "),
-        "",
-      );
+  };
+
+  for (const block of report.blocks) {
+    if (block.type === "image") {
+      const img = resolveImages([block.capabilityId], capabilities, transactions)[0];
+      if (img) {
+        out.push(`![${block.caption ?? img.name}](${img.url})`, "");
+        if (block.caption) out.push(`*${block.caption}*`, "");
+        else if (img.tx?.explorerUrl && img.tx.hash) {
+          out.push(`*${img.name} — [settle tx](${img.tx.explorerUrl})*`, "");
+        }
+      } else if (block.caption) {
+        out.push(`*${block.caption}*`, "");
+      }
+      sourcesLine(block.cites);
+    } else {
+      if (block.heading) out.push(`## ${block.heading}`, "");
+      out.push(block.body, "");
+      sourcesLine(block.cites);
     }
   }
 

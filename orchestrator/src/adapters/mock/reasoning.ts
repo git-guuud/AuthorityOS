@@ -18,14 +18,14 @@
  * illustration), so the fund-free demo is multi-endpoint and illustrated.
  */
 
+import type { Deliverable, DeliverableBlock } from "@authorityos/shared";
 import type { OrgGraph } from "@authorityos/shared";
 import type {
   AgentAction,
+  ComposeDeliverableInput,
   PlanAgentActionsInput,
   PlanOrgInput,
   ReasoningPort,
-  SynthesizeReportInput,
-  SynthesizedReport,
 } from "../../ports/index.js";
 import {
   defaultCapabilitiesBaseUrl,
@@ -178,24 +178,52 @@ export class MockReasoningAdapter implements ReasoningPort {
   }
 
   /**
-   * Deterministic synthesized report: one section per purchased source, each
-   * citing exactly the capability it was built from — so the engine's report
-   * flow (events, snapshot, provenance) is exercised without an LLM.
+   * Deterministic deliverable composition (no LLM): an `image` block for each
+   * generated-image source (so a comic/illustrated goal renders panels) and a
+   * `text` block for every other source, each citing exactly the capability it
+   * was built from. Input deliverables (sub-agent / upstream work) are prepended
+   * so the engine's composition + provenance flow is exercised end to end.
    */
-  async synthesizeReport({
+  async composeDeliverable({
     goal,
+    role,
     sources,
-  }: SynthesizeReportInput): Promise<SynthesizedReport> {
+    inputs,
+  }: ComposeDeliverableInput): Promise<Deliverable> {
+    const fromInputs: DeliverableBlock[] = inputs.flatMap((i) => i.deliverable.blocks);
+    const fromSources: DeliverableBlock[] = sources.map((s) =>
+      isMockImageSource(s.data)
+        ? {
+            type: "image",
+            caption: `[MOCK] ${s.name}`,
+            capabilityId: s.capabilityId,
+          }
+        : {
+            type: "text",
+            heading: `[MOCK] Findings from ${s.name}`,
+            body:
+              `[MOCK] Analysis written from the "${s.name}" payload purchased by the ` +
+              `${s.buyerRole} via x402.`,
+            cites: [s.capabilityId],
+          },
+    );
+    const blocks = [...fromInputs, ...fromSources];
     return {
-      title: `[MOCK] Research Report: ${goal}`,
-      summary: `[MOCK] Findings synthesized from ${sources.length} purchased data source(s).`,
-      sections: sources.map((s) => ({
-        heading: `[MOCK] Findings from ${s.name}`,
-        body:
-          `[MOCK] Analysis written from the "${s.name}" payload purchased by the ` +
-          `${s.buyerRole} via x402.`,
-        sourceCapabilityIds: [s.capabilityId],
-      })),
+      kind: "report",
+      title: `[MOCK] ${role} deliverable: ${goal}`,
+      summary: `[MOCK] Composed from ${sources.length} source(s) and ${inputs.length} input deliverable(s).`,
+      // Always at least one block so the deliverable is renderable.
+      blocks:
+        blocks.length > 0
+          ? blocks
+          : [{ type: "text", heading: "[MOCK] No sources", body: "[MOCK] Nothing was purchased." }],
     };
   }
+}
+
+/** True when a purchased payload is a Venice generated image (mock heuristic). */
+function isMockImageSource(data: unknown): boolean {
+  if (!data || typeof data !== "object") return false;
+  const d = data as { kind?: unknown; data?: { imageDataUrl?: unknown }; imageDataUrl?: unknown };
+  return d.kind === "image" || !!d.imageDataUrl || !!d.data?.imageDataUrl;
 }

@@ -288,34 +288,62 @@ export interface Capability {
 // ─── Mission report (the artifact the institution produces) ─────────────────
 
 /**
- * One section of the synthesized research report. Every claim's provenance is
- * carried as capability ids: each id resolves (client-side) to the purchased
- * capability and, through its `paymentTxId`, to the on-chain x402 settle that
- * bought the underlying data — so a section's numbers are one click from
- * BaseScan.
+ * One block of a {@link Deliverable} — the open-ended unit an agent composes its
+ * artifact from. A block is either prose or a generated image, and the ordered
+ * list of blocks IS the artifact's shape: a research report is a run of `text`
+ * blocks; a comic is a run of `image` blocks (panels) each with a caption. No
+ * artifact-specific schema — the goal decides the mix and order.
+ *
+ * Provenance rides on `cites` / `capabilityId`: a capability id resolves
+ * (client-side) to the purchased capability and, through its `paymentTxId`, to
+ * the on-chain x402 settle that bought the data or generated the image — so any
+ * claim or panel is one click from BaseScan.
  */
-export interface ReportSection {
-  heading: string;
-  /** Prose paragraphs (plain text; blank-line separated). */
-  body: string;
-  /** Capabilities whose purchased data backs this section's claims. */
-  sourceCapabilityIds: string[];
+export type DeliverableBlock =
+  | {
+      type: "text";
+      /** Optional section/panel heading. */
+      heading?: string;
+      /** Prose paragraphs (plain text; blank-line separated). */
+      body: string;
+      /** Capabilities whose purchased data backs this block's claims. */
+      cites?: string[];
+    }
+  | {
+      type: "image";
+      /** Caption / panel narration shown beneath the image. */
+      caption?: string;
+      /** The image capability whose `imageDataUrl` this block renders (provenance). */
+      capabilityId: string;
+      /** Any further capabilities the caption's facts are drawn from. */
+      cites?: string[];
+    };
+
+/**
+ * An open-ended work product an agent composes. Replaces the old fixed report:
+ * the same type serves a research report, a comic, a campaign brief, etc. —
+ * `kind` is a free-form, model-chosen label (display only) and `blocks` carry
+ * the actual content in render order.
+ */
+export interface Deliverable {
+  /** Free-form artifact label, e.g. "report" | "comic" | "campaign-brief". */
+  kind: string;
+  title: string;
+  /** One-line summary / logline / abstract. */
+  summary: string;
+  blocks: DeliverableBlock[];
 }
 
 /**
- * The mission's final artifact: a research report the Manager (Venice) writes
- * from the data the institution actually purchased. Produced by the report
- * synthesis step after capability purchases complete, before dissolution —
- * it (and the receipts) is what remains when the institution dissolves.
+ * The mission's final artifact: the {@link Deliverable} the Manager (Venice)
+ * composes from the institution's purchased data + its specialists' deliverables.
+ * Produced after purchases complete, before dissolution — it (and the receipts)
+ * is what remains when the institution dissolves.
  */
-export interface MissionReport {
+export interface MissionReport extends Deliverable {
   missionId: string;
-  /** Agent that wrote the report (the Manager). */
+  /** Agent that composed the artifact (the Manager). */
   authorAgentId: string;
-  title: string;
-  /** Executive summary / abstract. */
-  summary: string;
-  sections: ReportSection[];
   createdAt: ISODateTime;
 }
 

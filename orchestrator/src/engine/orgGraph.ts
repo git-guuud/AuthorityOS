@@ -219,7 +219,9 @@ export function fallbackOrgGraph(managerBudget: TokenAmount): OrgGraph {
       objective: "Gather the key data needed to answer the mission goal.",
       budget: research,
       dependsOn: [],
-      capabilities: ["reasoning"],
+      // The data gatherer needs CURRENT facts — grant web-search, not just stale
+      // training knowledge (reasoning kept as a fallback for timeless synthesis).
+      capabilities: ["web-search", "reasoning"],
     },
     {
       id: "brief-writer",

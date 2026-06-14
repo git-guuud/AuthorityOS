@@ -8,9 +8,10 @@
  *                       gates. The engine executes whatever graph it returns.
  *   2. planAgentActions — given a single agent's subtask, decide its next moves
  *                       (do work / buy a capability / spawn a sub-agent / done).
- *   3. synthesizeReport — after the purchases complete, write the mission's
- *                       actual artifact: a research report whose claims cite
- *                       the purchased capability payloads as sources.
+ *   3. composeDeliverable — applied recursively: each agent composes its own
+ *                       deliverable (open-ended blocks) from what it bought + the
+ *                       deliverables it received; the Manager's top-level call is
+ *                       the mission's final artifact (report, comic, …).
  *
  * Real adapter (Day 4) calls Venice and validates output against a strict JSON
  * schema. The mock adapter returns a deterministic, demo-friendly plan.
@@ -18,6 +19,7 @@
 
 import type {
   Budget,
+  Deliverable,
   OrgCapability,
   OrgGraph,
   TokenAmount,
@@ -49,19 +51,18 @@ export type AgentAction =
 
 /**
  * The output of one upstream dependency, threaded to a node as context when it
- * runs. This is what makes the DAG real: a downstream agent decides its actions
- * having SEEN what its `dependsOn` agents produced (their findings + the data
- * they bought), rather than planning blind.
+ * runs. This is what makes the DAG real *and* collaborative: a downstream agent
+ * (e.g. a Writer) decides its actions having SEEN the full {@link Deliverable}
+ * its `dependsOn` agents (e.g. a Researcher) produced — not just a one-line
+ * summary — so it can build directly on their work.
  */
 export interface DependencyOutput {
   /** The upstream node's role, e.g. "Lead Analyst". */
   role: string;
   /** What the upstream node was responsible for. */
   objective: string;
-  /** Its closing findings/summary. */
-  summary: string;
-  /** The (compacted) payload it produced/bought, so this node can build on it. */
-  data?: unknown;
+  /** The deliverable it produced, so this node can build on it. */
+  deliverable: Deliverable;
 }
 
 export interface PlanAgentActionsInput {
@@ -87,9 +88,10 @@ export interface PlanAgentActionsInput {
 }
 
 /**
- * One purchased capability payload handed to report synthesis as a source.
- * `capabilityId` is the provenance key: the report's sections cite it, and the
- * client resolves it to the x402 settle tx that bought the data.
+ * One purchased capability payload handed to composition as a source.
+ * `capabilityId` is the provenance key: a `Deliverable` block cites it, and the
+ * client resolves it to the x402 settle tx that bought the data (or generated
+ * the image).
  */
 export interface ReportSource {
   capabilityId: string;
@@ -101,22 +103,32 @@ export interface ReportSource {
   data: unknown;
 }
 
-export interface SynthesizeReportInput {
-  goal: string;
-  sources: ReportSource[];
+/** A sub-agent / dependency deliverable handed to a composing agent as input. */
+export interface DeliverableInput {
+  /** Role of the agent that produced it, e.g. "Research Agent". */
+  fromRole: string;
+  /** What that agent was responsible for. */
+  objective: string;
+  deliverable: Deliverable;
 }
 
-/** The synthesized report, before the engine stamps mission/author/createdAt. */
-export interface SynthesizedReport {
-  title: string;
-  /** Executive summary / abstract. */
-  summary: string;
-  sections: Array<{
-    heading: string;
-    body: string;
-    /** Which sources (by capabilityId) back this section's claims. */
-    sourceCapabilityIds: string[];
-  }>;
+/**
+ * Input to {@link ReasoningPort.composeDeliverable}. Applied recursively: a
+ * specialist composes its own deliverable from what IT bought (`sources`) plus
+ * the deliverables it received (`inputs`); the Manager composes the FINAL
+ * artifact the same way, with its specialists' deliverables as `inputs`.
+ */
+export interface ComposeDeliverableInput {
+  /** The overall mission goal — decides the artifact's shape (report, comic, …). */
+  goal: string;
+  /** The composing agent's role (e.g. "Manager", "Illustrator"). */
+  role: string;
+  /** What this agent was asked to deliver. */
+  objective: string;
+  /** Capabilities this agent purchased (provenance + raw data to draw on). */
+  sources: ReportSource[];
+  /** Deliverables from this agent's sub-agents / upstream dependencies. */
+  inputs: DeliverableInput[];
 }
 
 export interface ReasoningPort {
@@ -124,6 +136,10 @@ export interface ReasoningPort {
   planOrg(input: PlanOrgInput): Promise<OrgGraph>;
   /** A specialist decides its next actions, in order. */
   planAgentActions(input: PlanAgentActionsInput): Promise<AgentAction[]>;
-  /** The Manager writes the mission's report from the purchased payloads. */
-  synthesizeReport(input: SynthesizeReportInput): Promise<SynthesizedReport>;
+  /**
+   * Compose an agent's deliverable from its purchased sources + received
+   * deliverables. The Manager's top-level call produces the mission's final
+   * artifact (a report, a comic, …) — its shape follows the goal, not a template.
+   */
+  composeDeliverable(input: ComposeDeliverableInput): Promise<Deliverable>;
 }

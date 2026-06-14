@@ -39,6 +39,7 @@ const gateway = new VeniceGateway({
   webSearchModel: process.env.VENICE_WEB_SEARCH_MODEL,
   imageModel: process.env.VENICE_IMAGE_MODEL,
   timeoutMs: process.env.VENICE_TIMEOUT_MS ? Number(process.env.VENICE_TIMEOUT_MS) : undefined,
+  maxTokens: process.env.VENICE_MAX_TOKENS ? Number(process.env.VENICE_MAX_TOKENS) : undefined,
 });
 
 const app = createCapabilityApp({

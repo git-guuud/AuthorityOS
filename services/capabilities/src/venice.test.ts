@@ -94,6 +94,48 @@ describe("VeniceGateway.run — reasoning", () => {
   });
 });
 
+describe("VeniceGateway.run — thinking models", () => {
+  it("strips a <think> block and returns only the final answer", async () => {
+    const { fetchImpl } = fakeFetch({
+      "/chat/completions": chatResponse(
+        "<think>Let me consider budget caps and blast radius…</think>\nCaps bound the blast radius.",
+      ),
+    });
+    const gw = new VeniceGateway({ apiKey: KEY, fetchImpl });
+    const result = await gw.run("reasoning", "Why do budget caps matter?");
+    expect(result.data).toEqual({ answer: "Caps bound the blast radius." });
+  });
+
+  it("falls back to reasoning_content when content is empty (budget truncated)", async () => {
+    const { fetchImpl } = fakeFetch({
+      "/chat/completions": {
+        id: "cmpl-1",
+        choices: [{ message: { content: "", reasoning_content: "Caps bound the blast radius." } }],
+      },
+    });
+    const gw = new VeniceGateway({ apiKey: KEY, fetchImpl });
+    const result = await gw.run("reasoning", "Why do budget caps matter?");
+    expect(result.data).toEqual({ answer: "Caps bound the blast radius." });
+  });
+
+  it("502s only when BOTH content and reasoning_content are empty", async () => {
+    const { fetchImpl } = fakeFetch({
+      "/chat/completions": { id: "cmpl-1", choices: [{ message: { content: "", reasoning_content: "" } }] },
+    });
+    const gw = new VeniceGateway({ apiKey: KEY, fetchImpl });
+    const err = await gw.run("reasoning", "x").catch((e) => e);
+    expect(err).toBeInstanceOf(VeniceUpstreamError);
+    expect(String(err)).toMatch(/no message content/);
+  });
+
+  it("requests a generous default token budget so thinking is not truncated", async () => {
+    const { fetchImpl, calls } = fakeFetch({ "/chat/completions": chatResponse("ok") });
+    const gw = new VeniceGateway({ apiKey: KEY, fetchImpl });
+    await gw.run("reasoning", "hi");
+    expect(lastBody(calls).max_tokens).toBe(2000);
+  });
+});
+
 describe("VeniceGateway.run — web-search", () => {
   it("enables web search and returns the answer + citations", async () => {
     const citations = [

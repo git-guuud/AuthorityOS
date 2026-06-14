@@ -12,7 +12,14 @@ import { EventBus } from "../eventBus.js";
 import { createMockPorts } from "../adapters/mock/index.js";
 import { mockTxReceipt } from "../adapters/mock/util.js";
 import { OrchestrationEngine, extractImageDataUrl } from "./engine.js";
-import type { Clock, IdGenerator } from "../ports/index.js";
+import type { Clock, ComposeDeliverableInput, IdGenerator } from "../ports/index.js";
+
+/** Capability ids a composed deliverable references — image panels + text cites. */
+function citedIds(report: MissionReport): string[] {
+  return report.blocks.flatMap((b) =>
+    b.type === "image" ? [b.capabilityId, ...(b.cites ?? [])] : (b.cites ?? []),
+  );
+}
 
 /** Deterministic infra for tests: frozen clock, no real sleeps, counting ids. */
 const fixedClock: Clock = {
@@ -369,14 +376,14 @@ describe("OrchestrationEngine (mock ports)", () => {
     expect(report.missionId).toBe(mission.id);
     expect(report.authorAgentId).toBe(manager.id);
     expect(report.title.length).toBeGreaterThan(0);
-    expect(report.sections.length).toBeGreaterThan(0);
+    expect(report.blocks.length).toBeGreaterThan(0);
 
     // Provenance: every cited source resolves to an ACQUIRED capability — the
     // chain a client follows to the x402 settle tx.
     const acquiredIds = new Set(
       snap.capabilities.filter((c) => c.status === "acquired").map((c) => c.id),
     );
-    const cited = report.sections.flatMap((s) => s.sourceCapabilityIds);
+    const cited = citedIds(report);
     expect(cited.length).toBeGreaterThan(0);
     for (const id of cited) expect(acquiredIds.has(id)).toBe(true);
 
@@ -398,13 +405,13 @@ describe("OrchestrationEngine (mock ports)", () => {
     expect(log.some((e) => e.type === "report.failed")).toBe(false);
   });
 
-  it("hands the actual purchased payloads to synthesis as sources", async () => {
+  it("each agent composes from its OWN payloads; the Manager from its specialists' deliverables", async () => {
     const { store, events } = setup();
     const ports = createMockPorts();
-    let seen: unknown;
-    const original = ports.reasoning.synthesizeReport.bind(ports.reasoning);
-    ports.reasoning.synthesizeReport = (input) => {
-      seen = input;
+    const calls: ComposeDeliverableInput[] = [];
+    const original = ports.reasoning.composeDeliverable.bind(ports.reasoning);
+    ports.reasoning.composeDeliverable = (input) => {
+      calls.push(input);
       return original(input);
     };
     const engine = new OrchestrationEngine({
@@ -419,27 +426,32 @@ describe("OrchestrationEngine (mock ports)", () => {
 
     await engine.runMission(mission);
 
-    const input = seen as {
-      goal: string;
-      sources: Array<{ capabilityId: string; name: string; buyerRole: string; data: unknown }>;
-    };
-    expect(input.goal).toBe(mission.goal);
-    // One source per acquired capability, carrying the payload the x402
-    // purchase actually returned (the mock adapter's canned data shape).
+    // A buying specialist composes from the payload IT bought — the actual x402
+    // payload (the mock mirrors the real Venice envelope), not a description.
+    const buyer = calls.find((c) => c.sources.some((s) => s.data && typeof s.data === "object"));
+    expect(buyer).toBeDefined();
+    expect(
+      buyer!.sources.some(
+        (s) => (s.data as { provider?: string; kind?: string })?.provider === "Venice",
+      ),
+    ).toBe(true);
+
+    // The Manager's FINAL compose (the last call) assembles the institution's
+    // deliverables as inputs — composition, not a fixed template.
     const snap = store.snapshot(mission.id)!;
-    const acquired = snap.capabilities.filter((c) => c.status === "acquired");
-    expect(input.sources).toHaveLength(acquired.length);
-    expect(input.sources[0]!.capabilityId).toBe(acquired[0]!.id);
-    expect(input.sources[0]!.name).toBe(acquired[0]!.name);
-    expect(input.sources[0]!.buyerRole).toBe("Lead Analyst");
-    // The mock payload mirrors the real Venice gateway envelope (web-search here).
-    expect(input.sources[0]!.data).toMatchObject({ provider: "Venice", kind: "web-search" });
+    const managerAgent = snap.agents.find((a) => a.kind === "manager")!;
+    const final = calls.at(-1)!;
+    expect(final.goal).toBe(mission.goal);
+    expect(final.role).toBe(managerAgent.role);
+    expect(final.inputs.length).toBeGreaterThan(0);
   });
 
-  it("survives a synthesis failure: report.failed, mission still completes", async () => {
+  it("survives a final-compose failure: report.failed, mission still completes", async () => {
     const { store, events, log } = setup();
     const ports = createMockPorts();
-    ports.reasoning.synthesizeReport = () =>
+    // composeDeliverable rejects for EVERY agent: specialists fall back to their
+    // summary (mission carries on), and the Manager's final compose → report.failed.
+    ports.reasoning.composeDeliverable = () =>
       Promise.reject(new Error("venice flake"));
     const engine = new OrchestrationEngine({
       store,
@@ -494,7 +506,7 @@ describe("OrchestrationEngine (mock ports)", () => {
     expect(acquired.length).toBeGreaterThan(0);
     expect(acquired.every((c) => c.sellerAgentId !== null)).toBe(true);
     expect(snap.report).not.toBeNull();
-    const cited = new Set(snap.report!.sections.flatMap((s) => s.sourceCapabilityIds));
+    const cited = new Set(citedIds(snap.report!));
     for (const id of cited) {
       expect(acquired.some((c) => c.id === id)).toBe(true);
     }
@@ -611,10 +623,10 @@ describe("OrchestrationEngine (mock ports)", () => {
   it("trade phase: the sold work product carries the seller's findings and purchased data", async () => {
     const { store, events } = setup();
     const ports = createMockPorts();
-    let seen: { sources: Array<{ capabilityId: string; buyerRole: string; data: unknown }> } | undefined;
-    const original = ports.reasoning.synthesizeReport.bind(ports.reasoning);
-    ports.reasoning.synthesizeReport = (input) => {
-      seen = input as typeof seen;
+    const calls: ComposeDeliverableInput[] = [];
+    const original = ports.reasoning.composeDeliverable.bind(ports.reasoning);
+    ports.reasoning.composeDeliverable = (input) => {
+      calls.push(input);
       return original(input);
     };
     const engine = new OrchestrationEngine({
@@ -633,19 +645,22 @@ describe("OrchestrationEngine (mock ports)", () => {
     const lead = snap.agents.find((a) => a.role === "Lead Analyst")!;
     const leadProduct = snap.capabilities.find((c) => c.sellerAgentId === lead.id)!;
 
-    // The Manager's purchased work product reaches synthesis as a NARRATIVE
-    // source: the seller's findings, but NOT the re-embedded raw payload — that
-    // would double-feed the same data. The nested `purchasedSources` is stripped.
-    const source = seen!.sources.find((s) => s.capabilityId === leadProduct.id)!;
+    // The Manager's FINAL compose receives the purchased work product as a
+    // NARRATIVE source: the seller's findings, but NOT the re-embedded raw payload
+    // — that would double-feed the same data. The nested `purchasedSources` is
+    // stripped; the seller's composed `deliverable` rides along.
+    const final = calls.at(-1)!;
+    const source = final.sources.find((s) => s.capabilityId === leadProduct.id)!;
     expect(source.buyerRole).toBe("Manager Agent");
     const data = source.data as Record<string, unknown>;
     expect(data.seller).toBe("Lead Analyst");
     expect(data.findings).toContain("Landscape mapped");
     expect(data).not.toHaveProperty("purchasedSources");
 
-    // The raw external payload is still present exactly once — as the Lead
-    // Analyst's own direct-purchase source (where the data, and its citation, live).
-    const rawSource = seen!.sources.find((s) => s.capabilityId === lead.capabilityIds[0])!;
+    // The raw external payload reaches the LEAD ANALYST's own compose — where it
+    // bought it (that's where the data, and its citation, live now).
+    const leadCompose = calls.find((c) => c.role === "Lead Analyst")!;
+    const rawSource = leadCompose.sources.find((s) => s.capabilityId === lead.capabilityIds[0])!;
     expect(rawSource.buyerRole).toBe("Lead Analyst");
     expect(rawSource.data).toMatchObject({ provider: "Venice", kind: "web-search" });
   });
@@ -913,11 +928,17 @@ describe("OrchestrationEngine — reasoned DAG execution", () => {
         ]),
       );
     // Record the order roles are planned in, and the dependency context each got.
-    const calls: Array<{ role: string; deps: Array<{ role: string; summary: string }> }> = [];
+    const calls: Array<{ role: string; deps: Array<{ role: string; text: string }> }> = [];
     ports.reasoning.planAgentActions = (input) => {
       calls.push({
         role: input.agentRole,
-        deps: (input.dependencies ?? []).map((d) => ({ role: d.role, summary: d.summary })),
+        deps: (input.dependencies ?? []).map((d) => ({
+          role: d.role,
+          // Flatten the dependency's deliverable to text so the assertion can see it.
+          text: d.deliverable.blocks
+            .map((b) => (b.type === "text" ? b.body : ""))
+            .join(" "),
+        })),
       });
       return Promise.resolve([
         { type: "report-done", summary: `${input.agentRole} findings` },
@@ -943,7 +964,9 @@ describe("OrchestrationEngine — reasoned DAG execution", () => {
     // The downstream node planned having SEEN the upstream node's output.
     const downstream = calls[bIdx]!;
     expect(downstream.deps).toHaveLength(1);
-    expect(downstream.deps[0]).toEqual({ role: "Upstream", summary: "Upstream findings" });
+    expect(downstream.deps[0]!.role).toBe("Upstream");
+    // The downstream node planned having SEEN the upstream node's deliverable.
+    expect(downstream.deps[0]!.text).toContain("Upstream findings");
     // The upstream node had no dependencies.
     expect(calls[aIdx]!.deps).toEqual([]);
   });

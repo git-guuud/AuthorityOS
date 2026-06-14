@@ -162,7 +162,11 @@ export interface VeniceGatewayOptions {
   fetchImpl?: typeof fetch;
   /** Per-request abort timeout (ms). Default 30s. A hung Venice call must not pin a paid request. */
   timeoutMs?: number;
-  /** Max completion tokens for chat calls. Default 1000. */
+  /**
+   * Max completion tokens for chat calls. Default 2000 — thinking models (e.g.
+   * GLM) spend tokens on `<think>` reasoning before the answer, so a tight cap
+   * truncates the response to an empty `content`.
+   */
   maxTokens?: number;
   /** Image dimensions (1–1280). Default 1024×1024. */
   imageWidth?: number;
@@ -179,6 +183,37 @@ export interface ImageOptions {
 }
 
 const truncate = (s: string, n: number): string => (s.length > n ? `${s.slice(0, n)}…` : s);
+
+/**
+ * Strip chain-of-thought from a thinking model's output. Venice's strongest text
+ * models (e.g. GLM) emit reasoning wrapped in `<think>…</think>` before the
+ * final answer; a budget-truncated response can leave a dangling unclosed
+ * `<think>`. Remove both so the buyer gets the answer, not the scratchpad.
+ */
+function stripThinking(text: string): string {
+  return text
+    .replace(/<think>[\s\S]*?<\/think>/gi, "") // closed think blocks
+    .replace(/<think>[\s\S]*$/i, "") // a dangling, truncated think block
+    .trim();
+}
+
+/**
+ * Pull the model's answer out of a chat message, tolerating thinking models.
+ * Depending on the model the real answer lands in `content`, or — when the token
+ * budget is exhausted mid-reasoning — `content` is empty and the text sits in a
+ * separate `reasoning_content` field. Prefer the clean final answer; fall back
+ * to the de-thought reasoning so a *paid* call returns real text rather than
+ * 502-ing with "no message content".
+ */
+function extractAnswer(
+  message: { content?: unknown; reasoning_content?: unknown } | undefined,
+): string {
+  const content = typeof message?.content === "string" ? stripThinking(message.content) : "";
+  if (content.length > 0) return content;
+  const reasoning =
+    typeof message?.reasoning_content === "string" ? stripThinking(message.reasoning_content) : "";
+  return reasoning;
+}
 
 const MIME: Record<string, string> = {
   webp: "image/webp",
@@ -202,7 +237,7 @@ export class VeniceGateway {
   constructor(private readonly opts: VeniceGatewayOptions = {}) {
     this.fetchImpl = opts.fetchImpl ?? fetch;
     this.timeoutMs = opts.timeoutMs ?? 30_000;
-    this.maxTokens = opts.maxTokens ?? 1000;
+    this.maxTokens = opts.maxTokens ?? 2000;
     this.imageWidth = opts.imageWidth ?? 1024;
     this.imageHeight = opts.imageHeight ?? 1024;
     this.imageFormat = opts.imageFormat ?? "webp";
@@ -321,16 +356,17 @@ export class VeniceGateway {
     }
 
     const json = await this.post("/chat/completions", body);
-    const choices = json.choices as Array<{ message?: { content?: unknown; venice_parameters?: { web_search_citations?: unknown } } }> | undefined;
-    const content = choices?.[0]?.message?.content;
-    if (typeof content !== "string" || content.length === 0) {
+    const choices = json.choices as Array<{ message?: { content?: unknown; reasoning_content?: unknown; venice_parameters?: { web_search_citations?: unknown } } }> | undefined;
+    const message = choices?.[0]?.message;
+    const answer = extractAnswer(message);
+    if (answer.length === 0) {
       throw new VeniceUpstreamError(502, "Venice chat returned no message content");
     }
     // Citations may sit at the top level or on the choice message, depending on model.
     const top = (json.venice_parameters as { web_search_citations?: unknown } | undefined)?.web_search_citations;
-    const onMsg = choices?.[0]?.message?.venice_parameters?.web_search_citations;
+    const onMsg = message?.venice_parameters?.web_search_citations;
     const raw = (Array.isArray(top) ? top : Array.isArray(onMsg) ? onMsg : []) as VeniceCitation[];
-    return { answer: content, citations: raw };
+    return { answer, citations: raw };
   }
 
   /** A Venice image generation; returns the first image as a data URL. */

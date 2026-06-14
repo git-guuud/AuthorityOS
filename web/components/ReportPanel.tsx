@@ -13,7 +13,6 @@ import {
   artifactMarkdown,
   buildLedger,
   ledgerTotalSpent,
-  missionImages,
   resolveImages,
   resolveSources,
   type LedgerLine,
@@ -444,17 +443,6 @@ export function ReportPanel({
         : null,
     [report, ledger, capabilities, agents, transactions],
   );
-  // Illustrated artifact: a cover hero (first image cited anywhere, else any
-  // image the mission bought) + each section's cited visuals. Computed once so
-  // the cover isn't also rendered inside its own section.
-  const coverImage = useMemo<ReportImage | null>(() => {
-    if (!report) return null;
-    const cited = report.sections.flatMap((s) =>
-      resolveImages(s.sourceCapabilityIds, capabilities, transactions),
-    );
-    return cited[0] ?? missionImages(capabilities, transactions)[0] ?? null;
-  }, [report, capabilities, transactions]);
-
   const isActive = mission != null;
   const showReport = report != null;
   // A failure is loud here whether the report synthesis failed or the whole
@@ -780,7 +768,7 @@ export function ReportPanel({
               >
                 {reportStatus === "synthesizing"
                   ? "● DRAFT · writing…"
-                  : `● COMPLETE · ${report.sections.length} sections`}
+                  : `● COMPLETE · ${report.blocks.length} ${report.blocks.length === 1 ? "block" : "blocks"}`}
               </span>
             </div>
             <h1
@@ -807,14 +795,6 @@ export function ReportPanel({
               {report.summary}
             </p>
 
-            {coverImage && (
-              <ReportFigure
-                image={coverImage}
-                cover
-                onClick={onTx(coverImage.tx)}
-              />
-            )}
-
             <div
               style={{
                 height: 1,
@@ -824,26 +804,64 @@ export function ReportPanel({
               }}
             />
 
-            {report.sections.map((section, i) => {
-              const sectionImages = resolveImages(
-                section.sourceCapabilityIds,
-                capabilities,
-                transactions,
-              ).filter((img) => img.id !== coverImage?.id);
+            {/* The deliverable, block by block, in compose order: text blocks are
+                sections/captions; image blocks render the generated picture they
+                cite (the first block gets the larger hero treatment). A comic is
+                just a run of image blocks; a report a run of text blocks. */}
+            {report.blocks.map((block, i) => {
+              if (block.type === "image") {
+                const img = resolveImages(
+                  [block.capabilityId],
+                  capabilities,
+                  transactions,
+                )[0];
+                return (
+                  <section key={i} style={{ marginBottom: 24 }}>
+                    {img ? (
+                      <ReportFigure
+                        image={block.caption ? { ...img, name: block.caption } : img}
+                        cover={i === 0}
+                        onClick={onTx(img.tx)}
+                      />
+                    ) : (
+                      block.caption && (
+                        <p
+                          style={{
+                            margin: 0,
+                            fontSize: 13.5,
+                            lineHeight: 1.68,
+                            color: "#aeb6ca",
+                          }}
+                        >
+                          {block.caption}
+                        </p>
+                      )
+                    )}
+                    <SourceChips
+                      capabilityIds={block.cites ?? []}
+                      capabilities={capabilities}
+                      agents={agents}
+                      transactions={transactions}
+                    />
+                  </section>
+                );
+              }
               return (
                 <section key={i} style={{ marginBottom: 24 }}>
-                  <h2
-                    style={{
-                      margin: "0 0 9px",
-                      fontSize: 16.5,
-                      fontWeight: 600,
-                      color: COLORS.txt,
-                      letterSpacing: "-.2px",
-                    }}
-                  >
-                    {section.heading}
-                  </h2>
-                  {section.body.split(/\n{2,}/).map((para, j) => (
+                  {block.heading && (
+                    <h2
+                      style={{
+                        margin: "0 0 9px",
+                        fontSize: 16.5,
+                        fontWeight: 600,
+                        color: COLORS.txt,
+                        letterSpacing: "-.2px",
+                      }}
+                    >
+                      {block.heading}
+                    </h2>
+                  )}
+                  {block.body.split(/\n{2,}/).map((para, j) => (
                     <p
                       key={j}
                       style={{
@@ -857,15 +875,8 @@ export function ReportPanel({
                       {para}
                     </p>
                   ))}
-                  {sectionImages.map((img) => (
-                    <ReportFigure
-                      key={img.id}
-                      image={img}
-                      onClick={onTx(img.tx)}
-                    />
-                  ))}
                   <SourceChips
-                    capabilityIds={section.sourceCapabilityIds}
+                    capabilityIds={block.cites ?? []}
                     capabilities={capabilities}
                     agents={agents}
                     transactions={transactions}

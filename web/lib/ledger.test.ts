@@ -286,7 +286,7 @@ describe("resolveImages / missionImages", () => {
 });
 
 describe("artifactMarkdown", () => {
-  it("embeds a cover image (cited) once and per-section visuals, each traced to its settle", () => {
+  it("renders an image block once, traced to its settle tx", () => {
     const { agents, delegations, capabilities, transactions } = maps();
     capabilities.set(
       "cover",
@@ -303,19 +303,21 @@ describe("artifactMarkdown", () => {
     const report: MissionReport = {
       missionId: "m1",
       authorAgentId: "a_mgr",
+      kind: "report",
       title: "Illustrated Brief",
       summary: "With a cover.",
-      sections: [
-        { heading: "Cover Section", body: "B", sourceCapabilityIds: ["cover"] },
+      blocks: [
+        { type: "image", capabilityId: "cover" },
+        { type: "text", heading: "Cover Section", body: "B" },
       ],
       createdAt: AT,
     };
 
     const md = artifactMarkdown(report, ledger, capabilities, agents, transactions);
-    // The image is embedded as a markdown image with its data URL…
+    // The image block is embedded as a markdown image with its data URL…
     expect(md).toContain(`![Venice image — cover illustration](${IMG})`);
-    // …and as a COVER (with its settle-tx caption), appearing exactly once
-    // (not duplicated inside its own section).
+    // …with its settle-tx caption (no block caption → falls back to name + tx),
+    // appearing exactly once.
     expect(md).toContain(
       "*Venice image — cover illustration — [settle tx](https://sepolia.basescan.org/tx/0xabc)*",
     );
@@ -329,13 +331,15 @@ describe("artifactMarkdown", () => {
     const report: MissionReport = {
       missionId: "m1",
       authorAgentId: "a_mgr",
+      kind: "report",
       title: "NFT Gaming Market 2026",
       summary: "Findings from purchased live data.",
-      sections: [
+      blocks: [
         {
+          type: "text",
           heading: "Trends",
           body: "BTC momentum is positive.",
-          sourceCapabilityIds: ["c1"],
+          cites: ["c1"],
         },
       ],
       createdAt: AT,
@@ -375,9 +379,10 @@ describe("artifactMarkdown", () => {
     const report: MissionReport = {
       missionId: "m1",
       authorAgentId: "a_mgr",
+      kind: "report",
       title: "T",
       summary: "S",
-      sections: [{ heading: "H", body: "B", sourceCapabilityIds: ["c3"] }],
+      blocks: [{ type: "text", heading: "H", body: "B", cites: ["c3"] }],
       createdAt: AT,
     };
 

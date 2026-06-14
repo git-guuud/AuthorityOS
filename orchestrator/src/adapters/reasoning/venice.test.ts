@@ -131,7 +131,8 @@ describe("VeniceLLM (fake fetch — no network)", () => {
       objective: "gather",
       budget: "20000000", // 50% of 40 USDC
       dependsOn: [],
-      capabilities: ["reasoning"],
+      // No grant in the plan → all three (so a current-events agent can web-search).
+      capabilities: ["reasoning", "web-search", "image"],
     });
   });
 });

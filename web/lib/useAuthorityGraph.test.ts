@@ -211,10 +211,11 @@ describe("reduceAuthorityEvent", () => {
     const report = {
       missionId: MISSION_ID,
       authorAgentId: "a_mgr",
+      kind: "report",
       title: "Findings",
       summary: "From purchased data.",
-      sections: [
-        { heading: "Trends", body: "Up.", sourceCapabilityIds: ["c1"] },
+      blocks: [
+        { type: "text" as const, heading: "Trends", body: "Up.", cites: ["c1"] },
       ],
       createdAt: AT,
     };
@@ -227,7 +228,8 @@ describe("reduceAuthorityEvent", () => {
       s = reduce(s, event("report.completed", report, 2));
       expect(s.reportStatus).toBe("completed");
       expect(s.report?.title).toBe("Findings");
-      expect(s.report?.sections[0]?.sourceCapabilityIds).toEqual(["c1"]);
+      const block = s.report?.blocks[0];
+      expect(block?.type === "text" && block.cites).toEqual(["c1"]);
     });
 
     it("marks a failed synthesis without losing the rest of the graph", () => {

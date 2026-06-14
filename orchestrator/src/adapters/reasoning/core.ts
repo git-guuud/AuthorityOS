@@ -21,14 +21,20 @@
  * it's handed and expects a 402 challenge. See {@link capabilityEndpoint}.
  */
 
-import type { OrgCapability, OrgGraph, OrgNode, TokenAmount } from "@authorityos/shared";
+import type {
+  Deliverable,
+  DeliverableBlock,
+  OrgCapability,
+  OrgGraph,
+  OrgNode,
+  TokenAmount,
+} from "@authorityos/shared";
 import type {
   AgentAction,
+  ComposeDeliverableInput,
   PlanAgentActionsInput,
   PlanOrgInput,
   ReasoningPort,
-  SynthesizeReportInput,
-  SynthesizedReport,
 } from "../../ports/index.js";
 
 /** Raised when an LLM's (schema-constrained) output still fails validation. */
@@ -151,7 +157,10 @@ export const ORG_PLAN_SCHEMA = {
     },
     specialists: {
       type: "array",
-      description: "The specialist agents the Manager should create (1–3).",
+      description:
+        "The specialist agents the Manager should create (1–4). They may form a PIPELINE: " +
+        "use `dependsOn` to wire one specialist's output into another (a Writer that builds on a " +
+        "Researcher, an Illustrator that builds on the Writer), not just a flat fan-out.",
       items: {
         type: "object",
         additionalProperties: false,
@@ -165,6 +174,29 @@ export const ORG_PLAN_SCHEMA = {
             type: "number",
             description:
               "Fraction (0–1) of the mission budget delegated to this specialist. Shares should sum to ≤ 1.",
+          },
+          dependsOn: {
+            type: "array",
+            description:
+              "The exact `role` strings of the OTHER specialists whose output this one must consume before " +
+              "it can do its work (the data-dependency edges of the org). A downstream specialist is handed " +
+              "each upstream's full deliverable as context, so depend ONLY on what it actually builds on. " +
+              "Design a real pipeline when the goal benefits (e.g. an Illustrator `dependsOn` a Writer that " +
+              "`dependsOn` a Researcher). Leave empty for a specialist that can start from the goal alone. " +
+              "Never create a cycle.",
+            items: { type: "string" },
+          },
+          capabilities: {
+            type: "array",
+            description:
+              "Which Venice gateway capabilities this specialist may buy via x402 — grant only what its objective needs. " +
+              "`web-search` = a CURRENT answer with cited web sources (REQUIRED for anything recent, time-sensitive, " +
+              "or named after a specific event/company/product — news, prices, launches, 'latest', this year); " +
+              "`reasoning` = a strong model answers from its OWN training knowledge, which has a cutoff and may be " +
+              "out of date (use only for timeless analysis/synthesis, never for current facts); " +
+              "`image` = generate an illustration. Grant `web-search` to any specialist that must establish what is " +
+              "actually true right now. Omit to grant all three.",
+            items: { type: "string", enum: [...VENICE_CAPABILITY_KINDS] },
           },
         },
         required: ["role", "objective", "budgetShare"],
@@ -243,45 +275,75 @@ export const AGENT_ACTIONS_SCHEMA = {
   required: ["actions"],
 } as const;
 
-export const REPORT_SCHEMA = {
+/**
+ * The deliverable a composing agent returns. Open-ended: the `blocks` array IS
+ * the artifact's shape (a report = `text` blocks; a comic = `image` blocks).
+ *
+ * A block is a single FLAT object discriminated by `type` (NOT an `anyOf` union —
+ * some Venice models reject `anyOf` in structured output, per the venice adapter
+ * note). `mapDeliverable` enforces the per-type field rules + citation validity.
+ */
+export const DELIVERABLE_SCHEMA = {
   type: "object",
   additionalProperties: false,
   properties: {
+    kind: {
+      type: "string",
+      description:
+        "Free-form artifact label that fits the goal: 'report', 'comic', 'storyboard', 'campaign-brief', … (display only).",
+    },
     title: {
       type: "string",
-      description: "Report title — specific to the mission goal, not generic.",
+      description: "Artifact title — specific to the mission goal, not generic.",
     },
     summary: {
       type: "string",
       description:
-        "Executive summary: 2–4 sentences leading with the key findings and concrete numbers (named tokens/entities with their figures).",
+        "One line: an executive summary (lead with key findings + figures) for an analytical goal, or a logline for a creative/visual one.",
     },
-    sections: {
+    blocks: {
       type: "array",
       description:
-        "2–4 focused sections, each grounded in concrete numbers from the sources. Omit any section you cannot back with source data — no speculative or boilerplate filler.",
+        "The artifact, in render order (2–8 blocks). For an analytical goal: `text` blocks grounded in concrete facts from the sources (omit any you cannot back — no boilerplate). For a creative/visual goal: ONE `image` block per generated image (a comic panel, in narrative order), each with a caption — never drop an available image.",
       items: {
         type: "object",
         additionalProperties: false,
         properties: {
-          heading: { type: "string" },
+          type: {
+            type: "string",
+            enum: ["text", "image"],
+            description: "`text` = prose/section/panel-caption; `image` = render a generated image.",
+          },
+          heading: {
+            type: "string",
+            description: "(text) optional section heading or panel label ('Panel 1', …).",
+          },
           body: {
             type: "string",
             description:
-              "Prose paragraphs (blank-line separated) naming specific tokens/entities and their actual figures from the sources. Format readably ($5.7B, 117.3%). No claim without a number behind it.",
+              "(text) prose paragraphs (blank-line separated). Analytical: name entities + actual figures ($5.7B, 117.3%), no claim without support. Creative: narration. Required for a `text` block.",
           },
-          sourceCapabilityIds: {
+          caption: {
+            type: "string",
+            description: "(image) caption / panel narration shown beneath the image.",
+          },
+          capabilityId: {
+            type: "string",
+            description:
+              "(image) REQUIRED — the capabilityId of a source whose kind is 'image'; that generated image is what renders here. Must be a real id from the provided sources.",
+          },
+          cites: {
             type: "array",
             description:
-              "ONLY the capabilityIds whose numbers actually appear in THIS section (ids from the provided sources only) — not every source.",
+              "Capability ids whose data backs THIS block (real ids from the provided sources only) — not every source.",
             items: { type: "string" },
           },
         },
-        required: ["heading", "body", "sourceCapabilityIds"],
+        required: ["type"],
       },
     },
   },
-  required: ["title", "summary", "sections"],
+  required: ["kind", "title", "summary", "blocks"],
 } as const;
 
 // ─── Pure mappers: raw model JSON → port types (exported for tests) ───────────
@@ -290,6 +352,23 @@ interface RawSpecialist {
   role: string;
   objective: string;
   budgetShare: number;
+  capabilities?: unknown;
+  dependsOn?: unknown;
+}
+
+/**
+ * Normalize the Manager's granted capabilities for one specialist: keep only the
+ * three real gateway kinds, dedup, and — when the Manager grants none — fall back
+ * to ALL three (never reasoning-only, which would strand a current-events agent
+ * on stale training knowledge). The agent still picks the one that fits per buy.
+ */
+function resolveGrantedCapabilities(raw: unknown): OrgCapability[] {
+  if (!Array.isArray(raw)) return [...VENICE_CAPABILITY_KINDS];
+  const granted = raw.filter(
+    (c): c is OrgCapability => VENICE_CAPABILITY_KINDS.includes(c as OrgCapability),
+  );
+  const deduped = [...new Set(granted)];
+  return deduped.length > 0 ? deduped : [...VENICE_CAPABILITY_KINDS];
 }
 interface RawOrgPlan {
   summary: string;
@@ -306,17 +385,41 @@ function slugify(role: string, fallback: string): string {
 }
 
 /**
+ * Resolve a specialist's `dependsOn` role-refs (the only handle the Manager
+ * designs edges with) to the stable node ids the engine's DAG executor needs.
+ * Each ref is matched to a node by its role slug; self-refs, refs to roles that
+ * don't exist, and duplicates are dropped, leaving a clean set of resolved edge
+ * ids. (A real cycle among resolved edges is intentionally left for
+ * validateOrgGraph to catch and fall back on — not silently broken here.)
+ */
+function resolveDependsOn(
+  refs: unknown,
+  selfId: string,
+  roleToId: Map<string, string>,
+): string[] {
+  if (!Array.isArray(refs)) return [];
+  const resolved: string[] = [];
+  for (const ref of refs) {
+    if (typeof ref !== "string") continue;
+    const id = roleToId.get(slugify(ref, ""));
+    if (!id || id === selfId) continue; // unresolved or self → drop
+    resolved.push(id);
+  }
+  return [...new Set(resolved)];
+}
+
+/**
  * Map an LLM's org plan onto an {@link OrgGraph}. The Manager holds the full
  * mission budget (it sub-allocates below). Specialist budgets are computed from
  * their shares; if shares sum to > 1 they're normalized so the Manager never
  * sub-delegates more authority than it holds.
  *
- * NOTE (pivot staging): this maps the current flat ORG_PLAN_SCHEMA onto a FLAT
- * graph (each specialist a node with no `dependsOn`/`spawnOnDiscovery`/`gate`) —
- * a valid graph the engine executes as a fan-out. Teaching the live brain to
- * design true dependency/growth/gate graphs (a richer schema + prompt) is the
- * next task; the mock adapter already emits the full reasoned DAG. Either way the
- * engine validates the graph and falls back if it's unexecutable.
+ * The Manager designs the data flow too: each specialist's `dependsOn` lists the
+ * ROLES whose output it builds on, which {@link resolveDependsOn} maps onto the
+ * node ids the engine's topological executor threads (so a live comic goal can
+ * form a Researcher→Writer→Illustrator pipeline, not just a flat fan-out). The
+ * engine still validates the resulting graph (acyclic, refs resolve, budgets ≤
+ * cap) and falls back to a deterministic plan if it's unexecutable.
  */
 export function mapOrgGraph(raw: unknown, missionBudget: TokenAmount): OrgGraph {
   if (!raw || typeof raw !== "object") {
@@ -334,27 +437,48 @@ export function mapOrgGraph(raw: unknown, missionBudget: TokenAmount): OrgGraph 
     if (!s || typeof s.role !== "string" || typeof s.objective !== "string") {
       throw new ReasoningError("org plan: specialist missing role/objective");
     }
-    return { role: s.role, objective: s.objective, share: clampShare(s.budgetShare) };
+    return {
+      role: s.role,
+      objective: s.objective,
+      share: clampShare(s.budgetShare),
+      capabilities: resolveGrantedCapabilities(s.capabilities),
+      dependsOnRefs: s.dependsOn,
+    };
   });
 
   // Normalize so the specialists never collectively exceed the manager's cap.
   const total = clamped.reduce((sum, s) => sum + s.share, 0);
   const scale = total > 1 ? 1 / total : 1;
 
+  // First pass: assign every node a unique id and record role→id, so that
+  // `dependsOn` role-refs can resolve to ANY specialist (including forward refs
+  // to ones declared later). A role's first occurrence wins the slug (a ref to a
+  // duplicated role is ambiguous; the first is the sensible target).
   const usedIds = new Set<string>();
-  const nodes: OrgNode[] = clamped.map((s, i) => {
+  const roleToId = new Map<string, string>();
+  const withIds = clamped.map((s, i) => {
     let id = slugify(s.role, `node-${i}`);
     while (usedIds.has(id)) id = `${id}-${i}`; // keep ids unique (edges need them)
     usedIds.add(id);
-    return {
-      id,
-      role: s.role,
-      objective: s.objective,
-      budget: applyShare(missionBudget, s.share * scale),
-      dependsOn: [],
-      capabilities: ["reasoning"],
-    };
+    const roleSlug = slugify(s.role, `node-${i}`);
+    if (!roleToId.has(roleSlug)) roleToId.set(roleSlug, id);
+    return { ...s, id };
   });
+
+  // Second pass: resolve each specialist's `dependsOn` role-refs to node ids.
+  // The Manager designs edges by ROLE (the only handle it knows); we map them to
+  // the stable ids the engine's DAG executor needs. Self-refs and refs to roles
+  // that don't exist are dropped here (a graceful single-edge loss), so one bad
+  // ref can't sink the whole reasoned org — genuine structural problems (a real
+  // cycle, budgets over cap) are left to validateOrgGraph, which falls back.
+  const nodes: OrgNode[] = withIds.map((s) => ({
+    id: s.id,
+    role: s.role,
+    objective: s.objective,
+    budget: applyShare(missionBudget, s.share * scale),
+    dependsOn: resolveDependsOn(s.dependsOnRefs, s.id, roleToId),
+    capabilities: s.capabilities,
+  }));
 
   return { summary, managerBudget: missionBudget, nodes };
 }
@@ -477,56 +601,94 @@ export function mapAgentActions(
   return out.slice(0, doneIdx + 1);
 }
 
-interface RawReportSection {
-  heading: string;
-  body: string;
-  sourceCapabilityIds: string[];
+interface RawBlock {
+  type?: unknown;
+  heading?: unknown;
+  body?: unknown;
+  caption?: unknown;
+  capabilityId?: unknown;
+  cites?: unknown;
 }
-interface RawReport {
-  title: string;
-  summary: string;
-  sections: RawReportSection[];
+interface RawDeliverable {
+  kind?: unknown;
+  title?: unknown;
+  summary?: unknown;
+  blocks?: unknown;
+}
+
+/** Keep only the strings that name a real purchased capability (drop invented ids). */
+function validCites(raw: unknown, known: Set<string>): string[] {
+  const cited = Array.isArray(raw)
+    ? raw.filter((id): id is string => typeof id === "string" && known.has(id))
+    : [];
+  return [...new Set(cited)];
 }
 
 /**
- * Map an LLM's report onto {@link SynthesizedReport}. Citations are validated
- * against the actual purchased sources: an id the model invented (not among
- * `knownCapabilityIds`) is dropped, so every rendered citation provably resolves
- * to a real purchase (and its x402 settle tx).
+ * Map an LLM's composed deliverable onto a {@link Deliverable}. Every citation
+ * (and an image block's `capabilityId`) is validated against the actual
+ * purchased sources: an id the model invented (not among `knownCapabilityIds`)
+ * is dropped, and an `image` block that doesn't cite a REAL image capability is
+ * dropped entirely — so every rendered panel provably resolves to a purchase
+ * (and its x402 settle tx). Text blocks need a non-empty body.
+ *
+ * `imageCapabilityIds` is the subset of sources whose kind is "image"; only
+ * those can back an image block (you can't render a web-search answer).
  */
-export function mapReport(
+export function mapDeliverable(
   raw: unknown,
   knownCapabilityIds: string[],
-): SynthesizedReport {
+  imageCapabilityIds: string[] = [],
+): Deliverable {
   if (!raw || typeof raw !== "object") {
-    throw new ReasoningError("report: expected an object");
+    throw new ReasoningError("deliverable: expected an object");
   }
-  const { title, summary, sections } = raw as Partial<RawReport>;
+  const { kind, title, summary, blocks } = raw as RawDeliverable;
   if (typeof title !== "string" || title.length === 0) {
-    throw new ReasoningError("report: missing `title`");
+    throw new ReasoningError("deliverable: missing `title`");
   }
   if (typeof summary !== "string" || summary.length === 0) {
-    throw new ReasoningError("report: missing `summary`");
+    throw new ReasoningError("deliverable: missing `summary`");
   }
-  if (!Array.isArray(sections) || sections.length === 0) {
-    throw new ReasoningError("report: `sections` must be a non-empty array");
+  if (!Array.isArray(blocks) || blocks.length === 0) {
+    throw new ReasoningError("deliverable: `blocks` must be a non-empty array");
   }
   const known = new Set(knownCapabilityIds);
+  const images = new Set(imageCapabilityIds);
+
+  const mapped: DeliverableBlock[] = [];
+  for (const b of blocks as RawBlock[]) {
+    if (!b || typeof b !== "object") continue;
+    const cites = validCites(b.cites, known);
+    if (b.type === "image") {
+      // An image block is only renderable if it points at a real image capability.
+      if (typeof b.capabilityId !== "string" || !images.has(b.capabilityId)) continue;
+      mapped.push({
+        type: "image",
+        capabilityId: b.capabilityId,
+        ...(typeof b.caption === "string" && b.caption.length > 0 ? { caption: b.caption } : {}),
+        ...(cites.length > 0 ? { cites } : {}),
+      });
+    } else {
+      // Default any non-image block to text; it needs a body to be worth rendering.
+      if (typeof b.body !== "string" || b.body.trim().length === 0) continue;
+      mapped.push({
+        type: "text",
+        body: b.body,
+        ...(typeof b.heading === "string" && b.heading.length > 0 ? { heading: b.heading } : {}),
+        ...(cites.length > 0 ? { cites } : {}),
+      });
+    }
+  }
+  if (mapped.length === 0) {
+    throw new ReasoningError("deliverable: no renderable blocks after validation");
+  }
 
   return {
+    kind: typeof kind === "string" && kind.length > 0 ? kind : "report",
     title,
     summary,
-    sections: sections.map((s) => {
-      if (!s || typeof s.heading !== "string" || typeof s.body !== "string") {
-        throw new ReasoningError("report: section missing heading/body");
-      }
-      const cited = Array.isArray(s.sourceCapabilityIds)
-        ? s.sourceCapabilityIds.filter(
-            (id): id is string => typeof id === "string" && known.has(id),
-          )
-        : [];
-      return { heading: s.heading, body: s.body, sourceCapabilityIds: [...new Set(cited)] };
-    }),
+    blocks: mapped,
   };
 }
 
@@ -666,45 +828,77 @@ export interface StructuredLLM {
 const ORG_SYSTEM =
   "You are the Manager Agent in AuthorityOS — an operating system for organizational design. " +
   "Given a goal and a budget, you DESIGN AN INSTITUTION rather than doing the work yourself: " +
-  "decide which 1–3 specialist agents to create, what each is responsible for, and how to split " +
-  "the budget among them (as fractions of the mission budget, summing to ≤ 1). Make each specialist's " +
-  "objective CONCRETE and tied to the goal's actual subject (the sector, coins, or theme it names) so " +
-  "they gather data specific to the mission, not generic market overviews. Keep the org lean and " +
-  "purposeful. Reply only via the provided schema.";
+  "decide which 1–4 specialist agents to create, what each is responsible for, how to split " +
+  "the budget among them (as fractions of the mission budget, summing to ≤ 1), which Venice " +
+  "gateway capabilities each may buy, and HOW THEIR WORK FLOWS — wire one specialist's output into " +
+  "another with `dependsOn` (the exact upstream `role`) so the org is a real pipeline, not just a flat " +
+  "fan-out. A downstream specialist is handed each upstream's full deliverable as context, so make it " +
+  "`dependsOn` exactly what it builds on, and never form a cycle. " +
+  "DESIGN THE ORG AROUND WHAT THE GOAL ACTUALLY ASKS FOR: " +
+  "an analytical goal (research, analysis, a report or brief) typically wants a Researcher that GATHERS " +
+  "data specific to the goal's subject and a Writer that `dependsOn` it to draft the brief; a creative or " +
+  "VISUAL goal (a comic, illustration, storyboard, poster, infographic) wants the org to PRODUCE that " +
+  "artifact — typically a Researcher granted `web-search` to establish the real facts it should depict, a " +
+  "Writer granted `reasoning` that `dependsOn` the Researcher to turn those facts into a script / scene " +
+  "breakdown, and an Illustrator granted `image` (and a generous budget share) that `dependsOn` the Writer " +
+  "to generate the panels from the script. Make each specialist's objective CONCRETE and tied to the goal's " +
+  "actual subject, so they produce something specific to the mission, not a generic overview. " +
+  "CAPABILITY GRANTS MATTER: your own training knowledge has a cutoff and may be stale, so any specialist " +
+  "whose objective depends on what is true RIGHT NOW — recent or time-sensitive facts, news, prices, a " +
+  "specific company/product/event, anything the goal phrases as 'latest'/'current'/this year — MUST be " +
+  "granted `web-search`, never left to `reasoning` alone; and any specialist that must produce images MUST " +
+  "be granted `image`. Reason from internal knowledge only for timeless analysis. " +
+  "Keep the org lean and purposeful. Reply only via the provided schema.";
 
-const REPORT_SYSTEM =
-  "You are the Manager Agent in AuthorityOS writing the mission's final research report. You are given " +
-  "the mission goal and the SOURCES: real data payloads the institution purchased (each with a " +
-  "capabilityId). Write a concise, professional report that answers the goal using ONLY the source data. " +
-  "Rules: " +
-  "(1) BE SPECIFIC AND DATA-DRIVEN. Name individual tokens/entities and quote their ACTUAL figures from " +
-  "the sources — e.g. 'Chainlink (LINK) leads at a $5.7B market cap, +4.2% on the day'. Call out notable " +
-  "individual data points (largest by cap, biggest 24h/7d movers, standouts) rather than vague " +
-  "dataset-wide ranges; cite several distinct tokens, not just two or three. " +
-  "(2) NO FILLER. Every section must rest on concrete numbers from the sources. Do NOT add generic, " +
-  "speculative, or boilerplate sections (e.g. 'technological advancements', 'applications', 'future " +
-  "outlook') that the data cannot back — if the sources don't support a point, omit it. Prefer fewer, " +
-  "fully-supported sections over padding. " +
-  "(3) FORMAT FIGURES FOR HUMANS: market caps as $5.7B / $440M, prices with sensible precision, and " +
-  "percentages to at most one decimal (117.3%, not 117.29831%). " +
-  "(4) CITATIONS: in each section's `sourceCapabilityIds`, list ONLY the sources whose numbers actually " +
-  "appear in that section (ids from the provided sources only) — do not staple every source onto every " +
-  "section. " +
-  "Do not invent data. Reply only via the provided schema.";
+const COMPOSE_SYSTEM =
+  "You are an agent in AuthorityOS composing your deliverable. You are given your ROLE and objective, the " +
+  "SOURCES you purchased (real data payloads, each with a capabilityId; a source with \"kind\":\"image\" is a " +
+  "GENERATED IMAGE whose `prompt` field is the scene it depicts), and any INPUT DELIVERABLES handed to you " +
+  "by upstream agents (a Writer builds on a Researcher's deliverable, the Manager assembles its specialists'). " +
+  "Compose an artifact as an ordered list of BLOCKS, using ONLY this material. " +
+  "MATCH THE ARTIFACT TO THE GOAL: " +
+  "An ANALYTICAL goal (research, analysis, a report/brief) → `text` blocks. Be data-driven: name individual " +
+  "entities and quote their ACTUAL figures (e.g. 'Chainlink (LINK) leads at a $5.7B market cap, +4.2% on the " +
+  "day'); call out standouts over vague ranges; format figures for humans ($5.7B, 117.3%); no filler block " +
+  "the sources can't back. " +
+  "A CREATIVE/VISUAL goal (a comic, story, storyboard, illustrated piece) → one `image` block PER generated " +
+  "image, in narrative order, each with a `caption` (and `capabilityId` set to that image source's id so it " +
+  "renders). Optionally a short `text` intro. Ground captions in the researched facts (cite the relevant " +
+  "web-search/reasoning sources in `cites`). NEVER drop an available image — the images ARE the artifact. " +
+  "Every `image` block's `capabilityId` MUST be a real id of a \"kind\":\"image\" source; in `cites`, list " +
+  "ONLY the sources actually used in THAT block (real ids) — never invent ids, never staple every source " +
+  "onto every block. `kind` is a free-form label that fits the goal. Do not invent data. Reply only via the " +
+  "provided schema.";
 
 const ACTIONS_SYSTEM =
   "You are a specialist agent in AuthorityOS deciding your next moves for your subtask. Your options: " +
   "(1) buy-capability — purchase ONE capability from the institution's x402-gated Venice gateway to close " +
-  "a gap: `reasoning` (a strong open model reasons over your prompt and returns a written answer), " +
-  "`web-search` (a current answer with cited web sources), or `image` (generate an illustration from your " +
-  "prompt). Only buy a capability you are ALLOWED (your instructions list them). Choose the `prompt` " +
+  "a gap: `reasoning` (a strong open model answers from its OWN training knowledge, which has a cutoff and " +
+  "may be out of date — use only for timeless analysis), `web-search` (a CURRENT answer with cited web " +
+  "sources — use this for any recent, time-sensitive, or event/company/product-specific fact; never assume " +
+  "from memory whether something recent happened), or `image` (generate an illustration from your " +
+  "prompt). Only buy a capability you are ALLOWED (your instructions list them); if web-search is allowed " +
+  "and your objective touches current facts, prefer it over reasoning. Choose the `prompt` " +
   "carefully and make it SPECIFIC to the mission and your objective — it is exactly what Venice receives, " +
   "and what you buy becomes a cited source (or a rendered image) in the final artifact. x402 is merely HOW " +
   'you pay on-chain; the `name` is a short product label, never the payment rail and never "x402". ' +
   "(2) spawn-subagent — redelegate part of your budget when the subtask deserves its own specialist. " +
-  "(3) report-done. Prefer 0–2 actions, then report done. Each gateway call costs a small flat fee drawn " +
-  "from your delegated budget; redelegate conservatively as a fraction of that budget. " +
-  "Reply only via the provided schema.";
+  "(3) report-done. Prefer 0–2 actions, then report done — UNLESS your objective is to produce a SERIES of " +
+  "images (e.g. comic panels or a storyboard): then buy `image` once PER panel, each a distinct, sequential " +
+  "scene (name them 'Panel 1', 'Panel 2', …) that keeps the SAME characters and art style across panels for " +
+  "visual continuity and depicts the researched facts — typically 3–5 panels — then report done. Each " +
+  "gateway call costs a small flat fee drawn from your delegated budget; redelegate conservatively as a " +
+  "fraction of that budget. Reply only via the provided schema.";
+
+/**
+ * A "today is" line for the prompts. The model's weights have a training cutoff;
+ * stating the real current date is what lets it recognize that an event it has no
+ * memory of may simply be more recent than its knowledge — and reach for
+ * web-search instead of confidently asserting it never happened.
+ */
+function todayLine(): string {
+  return `Today's date is ${new Date().toISOString().slice(0, 10)}. Your training knowledge predates this and may be stale.`;
+}
 
 export interface ReasoningOptions {
   /**
@@ -734,7 +928,7 @@ export class StructuredReasoningAdapter implements ReasoningPort {
       // Org design is the hard reasoning step — pin Venice's strongest model.
       modelTier: "strong",
       system: ORG_SYSTEM,
-      user: `Mission goal: ${goal}\nMission budget (opaque units): ${budget}\nDesign the org.`,
+      user: `${todayLine()}\nMission goal: ${goal}\nMission budget (opaque units): ${budget}\nDesign the org.`,
       schema: ORG_PLAN_SCHEMA,
       schemaName: "org_plan",
     });
@@ -753,9 +947,9 @@ export class StructuredReasoningAdapter implements ReasoningPort {
     // agent plans having SEEN what it depends on, not blind.
     const upstream =
       dependencies && dependencies.length > 0
-        ? "\nUpstream findings you can build on:\n" +
+        ? "\nUpstream deliverables you can build on:\n" +
           dependencies
-            .map((d) => `- ${d.role} (${d.objective}): ${d.summary}`)
+            .map((d) => `- ${d.role} (${d.objective}): ${deliverableToText(d.deliverable)}`)
             .join("\n") +
           "\n"
         : "";
@@ -768,6 +962,7 @@ export class StructuredReasoningAdapter implements ReasoningPort {
       modelTier: "fast",
       system: ACTIONS_SYSTEM,
       user:
+        `${todayLine()}\n` +
         (missionGoal ? `Overall mission: ${missionGoal}\n` : "") +
         `You are the "${agentRole}".\nYour objective: ${objective}\n` +
         `Your delegated budget (opaque units): ${budget.allocated}\n` +
@@ -785,31 +980,45 @@ export class StructuredReasoningAdapter implements ReasoningPort {
     });
   }
 
-  async synthesizeReport({
+  async composeDeliverable({
     goal,
+    role,
+    objective,
     sources,
-  }: SynthesizeReportInput): Promise<SynthesizedReport> {
+    inputs,
+  }: ComposeDeliverableInput): Promise<Deliverable> {
     // The purchased payloads ARE the prompt: each source is injected (as JSON)
     // under its capabilityId so the model can only cite real purchases. Payloads
     // are compacted to their citable essentials first ({@link compactSourceData} —
-    // it also strips a Venice image's base64 data URL, which is no text source).
+    // it also strips a Venice image's base64 data URL, leaving its kind + scene
+    // prompt so an image block can caption + cite it).
     //
-    // Dedup by payload: agents re-buy the same capability and the Manager's work
-    // products re-embed the
-    // specialists' purchases — so the same data arrives several times under
-    // different capabilityIds. Feeding every copy wastes the context budget (each
-    // duplicate shrinks the per-source cap and truncates the real data) and makes
-    // the model staple the same sources onto every section. We keep the FIRST
-    // source for each distinct compacted payload; the dropped duplicates are
-    // identical data, and their purchases still show in the on-chain ledger.
-    const uniqueSources: Array<{ capabilityId: string; name: string; buyerRole: string; json: string }> =
-      [];
+    // Dedup by payload: the same data arrives several times under different
+    // capabilityIds (re-buys, re-embedded work products). Feeding every copy
+    // wastes the context budget and makes the model staple the same sources onto
+    // every block. We keep the FIRST source for each distinct compacted payload;
+    // the dropped duplicates are identical data, and their purchases still show
+    // in the on-chain ledger.
+    const uniqueSources: Array<{
+      capabilityId: string;
+      name: string;
+      buyerRole: string;
+      isImage: boolean;
+      json: string;
+    }> = [];
     const seen = new Set<string>();
     for (const s of sources) {
-      const json = JSON.stringify(compactSourceData(s.data), null, 2);
+      const compact = compactSourceData(s.data);
+      const json = JSON.stringify(compact, null, 2);
       if (seen.has(json)) continue;
       seen.add(json);
-      uniqueSources.push({ capabilityId: s.capabilityId, name: s.name, buyerRole: s.buyerRole, json });
+      uniqueSources.push({
+        capabilityId: s.capabilityId,
+        name: s.name,
+        buyerRole: s.buyerRole,
+        isImage: isImageSource(compact),
+        json,
+      });
     }
 
     // A shared char budget caps every (deduped) source so the whole prompt fits
@@ -818,30 +1027,83 @@ export class StructuredReasoningAdapter implements ReasoningPort {
       2_000,
       Math.floor(MAX_TOTAL_SOURCE_CHARS / Math.max(1, uniqueSources.length)),
     );
-    const sourcesBlock = uniqueSources
-      .map((s) => {
-        const body =
-          s.json.length > perSourceCap
-            ? `${s.json.slice(0, perSourceCap)}\n…(truncated to fit context)`
-            : s.json;
-        return (
-          `--- SOURCE capabilityId=${s.capabilityId} ` +
-          `name="${s.name}" purchasedBy="${s.buyerRole}" ---\n${body}`
-        );
-      })
-      .join("\n\n");
+    const sourcesBlock =
+      uniqueSources.length > 0
+        ? uniqueSources
+            .map((s) => {
+              const body =
+                s.json.length > perSourceCap
+                  ? `${s.json.slice(0, perSourceCap)}\n…(truncated to fit context)`
+                  : s.json;
+              return (
+                `--- SOURCE capabilityId=${s.capabilityId} ` +
+                `name="${s.name}" purchasedBy="${s.buyerRole}" ---\n${body}`
+              );
+            })
+            .join("\n\n")
+        : "(none)";
+
+    const inputsBlock =
+      inputs.length > 0
+        ? inputs
+            .map(
+              (i) =>
+                `--- INPUT from ${i.fromRole} (${i.objective}) ---\n${deliverableToText(i.deliverable)}`,
+            )
+            .join("\n\n")
+        : "(none)";
 
     const raw = await this.llm.complete({
-      // The artifact's quality matters — write it with the strong model.
+      // The artifact's quality matters — compose it with the strong model.
       modelTier: "strong",
-      system: REPORT_SYSTEM,
-      user: `Mission goal: ${goal}\n\nSOURCES (purchased data):\n\n${sourcesBlock}\n\nWrite the report.`,
-      schema: REPORT_SCHEMA,
-      schemaName: "mission_report",
+      system: COMPOSE_SYSTEM,
+      user:
+        `Mission goal: ${goal}\nYour role: ${role}\nYour objective: ${objective}\n\n` +
+        `SOURCES (data you purchased):\n\n${sourcesBlock}\n\n` +
+        `INPUT DELIVERABLES (from other agents):\n\n${inputsBlock}\n\n` +
+        "Compose your deliverable.",
+      schema: DELIVERABLE_SCHEMA,
+      schemaName: "deliverable",
     });
-    return mapReport(
-      raw,
-      uniqueSources.map((s) => s.capabilityId),
-    );
+
+    // Capability ids a composing agent may legitimately reference = its OWN
+    // purchases PLUS those already validated inside the input deliverables (an
+    // image panel the illustrator made, a source a researcher cited). Without the
+    // latter the Manager's final compose would drop every child's panel, since it
+    // didn't buy them itself — provenance was established upstream.
+    const knownIds = new Set(uniqueSources.map((s) => s.capabilityId));
+    const imageIds = new Set(uniqueSources.filter((s) => s.isImage).map((s) => s.capabilityId));
+    for (const i of inputs) {
+      for (const b of i.deliverable.blocks) {
+        if (b.type === "image") {
+          knownIds.add(b.capabilityId);
+          imageIds.add(b.capabilityId);
+        }
+        for (const c of b.cites ?? []) knownIds.add(c);
+      }
+    }
+    return mapDeliverable(raw, [...knownIds], [...imageIds]);
   }
+}
+
+/** True when a (compacted) source payload is a Venice generated image. */
+function isImageSource(compact: unknown): boolean {
+  return (
+    !!compact &&
+    typeof compact === "object" &&
+    (compact as { kind?: unknown }).kind === "image"
+  );
+}
+
+/** Flatten a deliverable to plain text for an upstream-context / input block. */
+export function deliverableToText(d: Deliverable): string {
+  const head = `${d.title} — ${d.summary}`;
+  const body = d.blocks
+    .map((b) =>
+      b.type === "image"
+        ? `[image${b.caption ? `: ${b.caption}` : ""}]`
+        : `${b.heading ? `${b.heading}: ` : ""}${b.body}`,
+    )
+    .join("\n");
+  return body ? `${head}\n${body}` : head;
 }

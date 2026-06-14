@@ -28,6 +28,7 @@ import type {
   CapabilityFailure,
   Caveat,
   Delegation,
+  Deliverable,
   Mission,
   MissionReport,
   MissionStatus,
@@ -48,6 +49,7 @@ import type { MissionState, Store } from "../store.js";
 import type {
   AgentIdentity,
   Clock,
+  DeliverableInput,
   EventSink,
   IdGenerator,
   Ports,
@@ -144,6 +146,23 @@ function requireAddress(agent: Agent): Address {
 }
 
 /**
+ * A minimal single-text-block {@link Deliverable} from an agent's closing
+ * summary — used as interim context for discovery children, and as the fallback
+ * when an agent bought nothing and received no inputs (so it still hands a
+ * well-formed deliverable up, without an LLM call).
+ */
+function textDeliverable(role: string, objective: string, summary: string): Deliverable {
+  const body =
+    summary && summary.trim().length > 0 ? summary : `${role} completed: ${objective}.`;
+  return {
+    kind: "note",
+    title: `${role} — ${objective}`,
+    summary: body.length > 200 ? `${body.slice(0, 197)}…` : body,
+    blocks: [{ type: "text", body }],
+  };
+}
+
+/**
  * The payload a capability contributes to report synthesis. A work product
  * (bought from a peer agent — `sellerAgentId != null`) re-embeds the specialist's
  * raw purchases under `purchasedSources`; those very payloads are ALSO present as
@@ -198,15 +217,18 @@ interface NodeOutput {
   objective: string;
   /** The node's closing findings. */
   summary: string;
-  /** Compacted payload of its first acquired capability (downstream context). */
+  /** Compacted payload of its first acquired capability (discovery-count context). */
   data: unknown;
+  /** The deliverable this node composed — threaded to dependents + the Manager. */
+  deliverable: Deliverable;
 }
 
-/** A finished worker the trade phase can list + sell (role/objective/summary). */
+/** A finished worker the trade phase can list + sell, plus its composed deliverable. */
 interface FinishedWorker {
   agent: Agent;
   objective: string;
   summary: string;
+  deliverable: Deliverable;
 }
 
 export class OrchestrationEngine {
@@ -294,7 +316,7 @@ export class OrchestrationEngine {
     // delegation, runs once its dependencies have produced their output (threaded
     // to it as context), grows sub-teams via redelegation when it discovers it
     // needs them, and gate nodes review + fire. Returns every finished worker.
-    const completed = await this.executeGraph(state, manager, graph);
+    const { workers: completed, topOutputs } = await this.executeGraph(state, manager, graph);
 
     // Rogue beat: pick the last finished worker that still holds authority (a
     // gate may have already fired one). It overspends, then waits to be fired.
@@ -315,9 +337,10 @@ export class OrchestrationEngine {
       await this.runRogueBeat(state, rogueAgentId, opts.rogueBeat);
     }
 
-    // All purchases are in → the Manager writes the mission's actual artifact
-    // (a research report citing the purchased payloads as sources).
-    await this.synthesizeReport(state, manager);
+    // All purchases are in → the Manager composes the mission's final artifact
+    // from its specialists' deliverables (its shape follows the goal — a report,
+    // a comic, …), citing the purchased payloads for provenance.
+    await this.composeFinalArtifact(state, manager, topOutputs);
 
     // Mission done → dissolve the institution back to the root account.
     await clock.sleep(400);
@@ -398,7 +421,7 @@ export class OrchestrationEngine {
     state: MissionState,
     manager: Agent,
     graph: OrgGraph,
-  ): Promise<FinishedWorker[]> {
+  ): Promise<{ workers: FinishedWorker[]; topOutputs: NodeOutput[] }> {
     const order = topoOrder(graph);
     const nodeById = new Map(graph.nodes.map((n) => [n.id, n] as const));
     const nodeAgent = new Map<string, Agent>(); // node id → its specialist agent
@@ -448,11 +471,24 @@ export class OrchestrationEngine {
         allowReasoningSpawn: true,
       });
       nodeOutput.set(nodeId, result.output);
-      completed.push({ agent, objective: node.objective, summary: result.output.summary });
+      completed.push({
+        agent,
+        objective: node.objective,
+        summary: result.output.summary,
+        deliverable: result.output.deliverable,
+      });
       completed.push(...result.children);
     }
 
-    return completed;
+    // The Manager composes the final artifact from the SINK nodes — those no other
+    // node depends on (each already folds its upstream chain in, since every node
+    // composes from its dependencies). A flat graph → every node is a sink.
+    const dependedOn = new Set(graph.nodes.flatMap((n) => n.dependsOn));
+    const topOutputs = [...nodeOutput.entries()]
+      .filter(([id]) => !dependedOn.has(id))
+      .map(([, o]) => o);
+
+    return { workers: completed, topOutputs };
   }
 
   /**
@@ -488,8 +524,7 @@ export class OrchestrationEngine {
       dependencies: ctx.deps.map((d) => ({
         role: d.role,
         objective: d.objective,
-        summary: d.summary,
-        data: d.data,
+        deliverable: d.deliverable,
       })),
     });
 
@@ -508,14 +543,19 @@ export class OrchestrationEngine {
             action.budget,
           );
           if (child) {
-            const childSummary = await this.runLeafWork(
+            const childOut = await this.runLeafWork(
               state,
               child,
               action.role,
               action.objective,
               ctx.deps,
             );
-            children.push({ agent: child, objective: action.objective, summary: childSummary });
+            children.push({
+              agent: child,
+              objective: action.objective,
+              summary: childOut.summary,
+              deliverable: childOut.deliverable,
+            });
           }
           break;
         }
@@ -528,25 +568,42 @@ export class OrchestrationEngine {
       await clock.sleep(300);
     }
 
-    const output: NodeOutput = {
-      role: ctx.role,
-      objective: ctx.objective,
-      summary,
-      data: this.nodeData(state, agent.id),
-    };
+    const data = this.nodeData(state, agent.id);
 
     // Bounded data-driven growth: read what it bought, spawn ≤ maxChildren helpers
-    // via real redelegation. The new nodes join the live graph and run too.
+    // via real redelegation. They get the node's findings-so-far as interim context
+    // (its FINAL deliverable is composed below, FROM these children).
     if (ctx.spawnOnDiscovery) {
+      const interim: NodeOutput = {
+        role: ctx.role,
+        objective: ctx.objective,
+        summary,
+        data,
+        deliverable: textDeliverable(ctx.role, ctx.objective, summary),
+      };
       const grown = await this.spawnDiscoveryChildren(
         state,
         agent,
         ctx.spawnOnDiscovery,
-        output,
+        interim,
       );
       children.push(...grown);
     }
 
+    // This agent composes its OWN deliverable from what it bought + the
+    // deliverables it received (its dependencies' + its children's) — the same
+    // recursive operation the Manager uses for the final artifact.
+    const deliverable = await this.composeAgentDeliverable(
+      state,
+      agent,
+      ctx.role,
+      ctx.objective,
+      summary,
+      ctx.deps,
+      children,
+    );
+
+    const output: NodeOutput = { role: ctx.role, objective: ctx.objective, summary, data, deliverable };
     return { output, children };
   }
 
@@ -570,8 +627,13 @@ export class OrchestrationEngine {
       const objective = `Deep-dive segment ${i + 1} discovered by the ${parent.role}.`;
       const child = await this.redelegateChild(state, parent, role, spawn.perItemBudget);
       if (!child) break;
-      const summary = await this.runLeafWork(state, child, role, objective, [parentOutput]);
-      children.push({ agent: child, objective, summary });
+      const childOut = await this.runLeafWork(state, child, role, objective, [parentOutput]);
+      children.push({
+        agent: child,
+        objective,
+        summary: childOut.summary,
+        deliverable: childOut.deliverable,
+      });
     }
     return children;
   }
@@ -598,7 +660,7 @@ export class OrchestrationEngine {
     role: string,
     objective: string,
     deps: NodeOutput[],
-  ): Promise<string> {
+  ): Promise<NodeOutput> {
     const result = await this.runNodeWork(state, agent, {
       role,
       objective,
@@ -606,7 +668,7 @@ export class OrchestrationEngine {
       deps,
       allowReasoningSpawn: false,
     });
-    return result.output.summary;
+    return result.output;
   }
 
   /**
@@ -678,6 +740,67 @@ export class OrchestrationEngine {
     return cap ? compactSourceData(state.capabilityData.get(cap.id) ?? null) : null;
   }
 
+  /** An agent's own purchased capabilities, as composition sources (with provenance). */
+  private agentSources(state: MissionState, agentId: string): ReportSource[] {
+    return [...state.capabilities.values()]
+      .filter(
+        (c) =>
+          c.ownerAgentId === agentId &&
+          c.status === "acquired" &&
+          state.capabilityData.has(c.id),
+      )
+      .map((c) => ({
+        capabilityId: c.id,
+        name: c.name,
+        buyerRole: state.agents.get(c.ownerAgentId)?.role ?? "Unknown Agent",
+        data: reportSourceData(c, state.capabilityData.get(c.id)),
+      }));
+  }
+
+  /**
+   * Compose one agent's deliverable from what it bought (`sources`) + the
+   * deliverables it received (its dependencies' + its children's). When it has
+   * neither, fall back to a minimal text deliverable from its closing summary
+   * (no LLM call) — a leaf that only did grunt work still hands something up.
+   */
+  private async composeAgentDeliverable(
+    state: MissionState,
+    agent: Agent,
+    role: string,
+    objective: string,
+    summary: string,
+    deps: NodeOutput[],
+    children: FinishedWorker[],
+  ): Promise<Deliverable> {
+    const sources = this.agentSources(state, agent.id);
+    const inputs: DeliverableInput[] = [
+      ...deps.map((d) => ({ fromRole: d.role, objective: d.objective, deliverable: d.deliverable })),
+      ...children.map((c) => ({
+        fromRole: c.agent.role,
+        objective: c.objective,
+        deliverable: c.deliverable,
+      })),
+    ];
+    if (sources.length === 0 && inputs.length === 0) {
+      return textDeliverable(role, objective, summary);
+    }
+    try {
+      return await this.deps.ports.reasoning.composeDeliverable({
+        goal: state.mission.goal,
+        role,
+        objective,
+        sources,
+        inputs,
+      });
+    } catch (err) {
+      // A specialist's compose flake must NOT crash the graph — it hands up a
+      // minimal deliverable from its summary, and the mission carries on. (The
+      // Manager's final compose has its own failure path → report.failed.)
+      console.warn(`[engine] ${role} deliverable composition failed; using summary:`, err);
+      return textDeliverable(role, objective, summary);
+    }
+  }
+
   /**
    * The trade phase — coordination via prices, bounded by the delegation chain.
    * Each finished specialist packages its work (its closing findings + the
@@ -692,11 +815,11 @@ export class OrchestrationEngine {
   private async tradeWorkProducts(
     state: MissionState,
     manager: Agent,
-    workers: Array<{ agent: Agent; objective: string; summary: string }>,
+    workers: FinishedWorker[],
   ): Promise<void> {
     const { ports, clock } = this.deps;
 
-    for (const { agent, objective, summary } of workers) {
+    for (const { agent, objective, summary, deliverable } of workers) {
       const seller = state.agents.get(agent.id);
       // A fired (revoked) agent doesn't get paid — its authority is gone.
       if (!seller || this.authorityRevoked(state, seller.id)) continue;
@@ -710,6 +833,9 @@ export class OrchestrationEngine {
         seller: seller.role,
         objective,
         findings: summary,
+        // The specialist's composed deliverable (its actual work product) travels
+        // with the listing, so a buyer gets the structured artifact, not a blurb.
+        deliverable,
         purchasedSources: seller.capabilityIds
           .map((id) => state.capabilities.get(id))
           .filter((c): c is Capability => !!c && c.status === "acquired")
@@ -850,41 +976,46 @@ export class OrchestrationEngine {
   }
 
   /**
-   * Report synthesis — the mission's artifact. The Manager (the ReasoningPort
-   * brain) writes the research report from the payloads the institution actually
-   * purchased; each section cites the capability ids its claims came from, so a
-   * claim resolves through the capability's payment tx to the on-chain settle.
+   * The mission's final artifact. The Manager (the ReasoningPort brain) COMPOSES
+   * it from its specialists' deliverables (the SINK nodes' outputs) — the same
+   * recursive `composeDeliverable` each agent used — plus the work products it
+   * bought (provenance). Its shape follows the goal: a report (text blocks), a
+   * comic (image-panel blocks), … An image block carries the capabilityId of the
+   * generated image it renders, so it resolves through that capability's payment
+   * tx to the on-chain settle.
    *
-   * Resilient by design: a synthesis failure (e.g. a Venice flake) publishes
+   * Resilient by design: a composition failure (e.g. a Venice flake) publishes
    * `report.failed` and lets the mission continue to dissolve — the receipts
    * remain even if the artifact doesn't.
    */
-  private async synthesizeReport(
+  private async composeFinalArtifact(
     state: MissionState,
     manager: Agent,
+    topOutputs: NodeOutput[],
   ): Promise<void> {
-    // Sources = every acquired capability whose purchased payload we retained.
-    // Raw external buys contribute their data; peer-bought work products
-    // contribute only the specialist's findings (their embedded raw payloads are
-    // already here as their own sources — see {@link reportSourceData}).
-    const sources: ReportSource[] = [...state.capabilities.values()]
-      .filter((c) => c.status === "acquired" && state.capabilityData.has(c.id))
-      .map((c) => ({
-        capabilityId: c.id,
-        name: c.name,
-        buyerRole: state.agents.get(c.ownerAgentId)?.role ?? "Unknown Agent",
-        data: reportSourceData(c, state.capabilityData.get(c.id)),
-      }));
-    if (sources.length === 0) return; // nothing was bought — no report to write
+    // Inputs = the specialists' composed deliverables (sinks of the org graph).
+    // Sources = the work products the Manager itself bought (provenance + the
+    // x402 economy); the deliverables' image blocks already cite the original
+    // image capabilities (owned by the illustrator), which resolve in the snapshot.
+    const inputs: DeliverableInput[] = topOutputs.map((o) => ({
+      fromRole: o.role,
+      objective: o.objective,
+      deliverable: o.deliverable,
+    }));
+    const sources = this.agentSources(state, manager.id);
+    if (inputs.length === 0 && sources.length === 0) return; // nothing was produced
 
     this.publish(state, "report.synthesizing", { agentId: manager.id });
     try {
-      const synthesized = await this.deps.ports.reasoning.synthesizeReport({
+      const composed = await this.deps.ports.reasoning.composeDeliverable({
         goal: state.mission.goal,
+        role: manager.role,
+        objective: "Compose the mission's final artifact for the user.",
         sources,
+        inputs,
       });
       const report: MissionReport = {
-        ...synthesized,
+        ...composed,
         missionId: state.mission.id,
         authorAgentId: manager.id,
         createdAt: this.deps.clock.now(),
@@ -892,7 +1023,7 @@ export class OrchestrationEngine {
       state.report = report;
       this.publish(state, "report.completed", report);
     } catch (err) {
-      console.warn("[engine] report synthesis failed (mission continues):", err);
+      console.warn("[engine] final artifact composition failed (mission continues):", err);
       this.publish(state, "report.failed", {
         agentId: manager.id,
         reason: err instanceof Error ? err.message : String(err),

@@ -4,12 +4,14 @@ import {
   ReasoningError,
   StructuredReasoningAdapter,
   compactSourceData,
+  deliverableToText,
   mapAgentActions,
+  mapDeliverable,
   mapOrgGraph,
-  mapReport,
   type CompleteArgs,
   type StructuredLLM,
 } from "./core.js";
+import { validateOrgGraph } from "../../engine/orgGraph.js";
 
 const MISSION_BUDGET = "50000000"; // 50 USDC (6dp)
 
@@ -40,11 +42,97 @@ describe("mapOrgGraph", () => {
       ["Research Agent", "30000000"], // 60%
       ["Writer Agent", "10000000"], //   20%
     ]);
-    // Each specialist becomes a valid flat node: a stable slug id, no deps, a
-    // default capability (the live brain's graph is flat until Task C).
+    // Each specialist becomes a valid flat node: a stable slug id, no deps, and
+    // — when the Manager grants no capabilities — ALL three (never reasoning-only,
+    // which would strand a current-events agent on stale training knowledge).
     expect(graph.nodes.map((n) => n.id)).toEqual(["research-agent", "writer-agent"]);
     expect(graph.nodes.every((n) => n.dependsOn.length === 0)).toBe(true);
-    expect(graph.nodes.every((n) => n.capabilities.length > 0)).toBe(true);
+    expect(graph.nodes.every((n) => n.capabilities.length === 3)).toBe(true);
+  });
+
+  it("honors the Manager's per-specialist capability grants (filtered to real kinds)", () => {
+    const graph = mapOrgGraph(
+      {
+        summary: "Granted capabilities.",
+        specialists: [
+          { role: "Researcher", objective: "current facts", budgetShare: 0.5, capabilities: ["web-search"] },
+          // bogus kinds are dropped; valid ones kept + deduped
+          { role: "Illustrator", objective: "draw it", budgetShare: 0.5, capabilities: ["image", "image", "bogus"] },
+        ],
+      },
+      MISSION_BUDGET,
+    );
+    expect(graph.nodes.map((n) => n.capabilities)).toEqual([["web-search"], ["image"]]);
+  });
+
+  it("falls back to all three capabilities when the grant is empty or all-bogus", () => {
+    const graph = mapOrgGraph(
+      {
+        summary: "Empty/bogus grants.",
+        specialists: [
+          { role: "Empty", objective: "x", budgetShare: 0.4, capabilities: [] },
+          { role: "Bogus", objective: "y", budgetShare: 0.4, capabilities: ["nope", "x402"] },
+        ],
+      },
+      MISSION_BUDGET,
+    );
+    for (const n of graph.nodes) {
+      expect([...n.capabilities].sort()).toEqual(["image", "reasoning", "web-search"]);
+    }
+  });
+
+  it("resolves `dependsOn` role-refs to node ids — a real pipeline, validatable", () => {
+    // A comic goal: Researcher → Writer → Illustrator. The Manager wires the
+    // edges by ROLE (incl. a forward ref: the Writer is declared before the
+    // Illustrator it feeds), and we resolve them to the stable node ids.
+    const graph = mapOrgGraph(
+      {
+        summary: "Comic pipeline.",
+        specialists: [
+          { role: "Researcher", objective: "establish the facts", budgetShare: 0.3, capabilities: ["web-search"] },
+          {
+            role: "Writer",
+            objective: "turn facts into a script",
+            budgetShare: 0.2,
+            capabilities: ["reasoning"],
+            dependsOn: ["Researcher"],
+          },
+          {
+            role: "Illustrator",
+            objective: "draw the panels from the script",
+            budgetShare: 0.4,
+            capabilities: ["image"],
+            dependsOn: ["Writer"],
+          },
+        ],
+      },
+      MISSION_BUDGET,
+    );
+
+    expect(graph.nodes.map((n) => [n.id, n.dependsOn])).toEqual([
+      ["researcher", []],
+      ["writer", ["researcher"]],
+      ["illustrator", ["writer"]],
+    ]);
+    // Real dependency edges that the engine's safety layer accepts as executable.
+    expect(validateOrgGraph(graph, MISSION_BUDGET).ok).toBe(true);
+  });
+
+  it("drops self-refs and refs to roles that don't exist (one bad edge can't sink the org)", () => {
+    const graph = mapOrgGraph(
+      {
+        summary: "Sloppy edges.",
+        specialists: [
+          { role: "Lead", objective: "x", budgetShare: 0.4, dependsOn: ["Lead", "Ghost"] },
+          { role: "Writer", objective: "y", budgetShare: 0.4, dependsOn: ["Lead", "Lead", 42] },
+        ],
+      },
+      MISSION_BUDGET,
+    );
+    // Self-ref ("Lead"→"Lead") and the unknown "Ghost" are dropped; the Writer's
+    // duplicate + non-string refs collapse to a single resolved edge.
+    expect(graph.nodes.map((n) => n.dependsOn)).toEqual([[], ["lead"]]);
+    expect(validateOrgGraph(graph, MISSION_BUDGET).ok).toBe(true);
   });
 
   it("keeps node ids unique even when roles collide", () => {
@@ -196,6 +284,24 @@ describe("mapAgentActions", () => {
     });
   });
 
+  it("keeps every image buy before report-done (multipanel comic: one buy per panel)", () => {
+    const panel = (n: number) => ({
+      type: "buy-capability",
+      name: `Panel ${n}`,
+      capability: "image",
+      prompt: `comic panel ${n}: SpaceX rocket, scene ${n}`,
+    });
+    const actions = mapAgentActions(
+      { actions: [panel(1), panel(2), panel(3), panel(4), { type: "report-done", summary: "comic drawn" }] },
+      agentBudget,
+      { capabilitiesBaseUrl: SELLER, allowedCapabilities: ["image"] },
+    );
+    const buys = actions.filter((a) => a.type === "buy-capability");
+    expect(buys).toHaveLength(4); // no hard cap — all four panels survive
+    expect(buys.every((b) => b.type === "buy-capability" && b.endpoint.includes("/venice/image"))).toBe(true);
+    expect(actions.at(-1)).toEqual({ type: "report-done", summary: "comic drawn" });
+  });
+
   it("drops a buy when the node may buy no capability (empty allowed set)", () => {
     const actions = mapAgentActions(
       {
@@ -283,59 +389,85 @@ describe("mapAgentActions", () => {
   });
 });
 
-describe("mapReport", () => {
+describe("mapDeliverable", () => {
   const RAW = {
+    kind: "report",
     title: "NFT Gaming Market 2026",
     summary: "Key findings.",
-    sections: [
+    blocks: [
       {
+        type: "text",
         heading: "Market trends",
         body: "BTC at $62k.\n\nMomentum is positive.",
-        sourceCapabilityIds: ["cap_1", "cap_1", "cap_ghost"],
+        cites: ["cap_1", "cap_1", "cap_ghost"],
       },
     ],
   };
 
-  it("maps a valid report and dedupes citations", () => {
-    const report = mapReport(RAW, ["cap_1", "cap_2"]);
-    expect(report.title).toBe("NFT Gaming Market 2026");
-    expect(report.sections).toHaveLength(1);
+  it("maps a valid deliverable and dedupes citations", () => {
+    const d = mapDeliverable(RAW, ["cap_1", "cap_2"]);
+    expect(d.kind).toBe("report");
+    expect(d.title).toBe("NFT Gaming Market 2026");
+    expect(d.blocks).toHaveLength(1);
+    expect(d.blocks[0]).toMatchObject({ type: "text", heading: "Market trends" });
     // Duplicate citation collapsed; only known capability ids survive.
-    expect(report.sections[0]!.sourceCapabilityIds).toEqual(["cap_1"]);
+    expect(d.blocks[0]!.cites).toEqual(["cap_1"]);
   });
 
   it("drops invented citations — only ids of real purchases survive", () => {
-    const report = mapReport(RAW, ["cap_2"]); // cap_1 was never purchased
-    expect(report.sections[0]!.sourceCapabilityIds).toEqual([]);
+    const d = mapDeliverable(RAW, ["cap_2"]); // cap_1 was never purchased
+    expect(d.blocks[0]!.cites).toBeUndefined(); // no valid cites → omitted
   });
 
-  it("rejects malformed reports", () => {
-    expect(() => mapReport(null, [])).toThrow(ReasoningError);
-    expect(() => mapReport({ summary: "s", sections: [] }, [])).toThrow(
-      /title/,
+  it("keeps an image block only when it cites a REAL image capability", () => {
+    const raw = {
+      title: "SpaceX IPO — a comic",
+      summary: "Three panels.",
+      blocks: [
+        { type: "image", caption: "Panel 1", capabilityId: "img_1" },
+        { type: "image", caption: "Panel 2", capabilityId: "not_an_image" }, // text-only source → drop
+        { type: "image", caption: "Panel 3", capabilityId: "ghost" }, // unknown → drop
+      ],
+    };
+    const d = mapDeliverable(raw, ["img_1", "not_an_image"], ["img_1"]);
+    expect(d.blocks).toHaveLength(1);
+    expect(d.blocks[0]).toEqual({ type: "image", capabilityId: "img_1", caption: "Panel 1" });
+  });
+
+  it("defaults kind to 'report' and drops empty text blocks", () => {
+    const d = mapDeliverable(
+      { title: "t", summary: "s", blocks: [{ type: "text", body: "real" }, { type: "text", body: "  " }] },
+      [],
     );
-    expect(() => mapReport({ title: "t", sections: [{}] }, [])).toThrow(
-      /summary/,
-    );
-    expect(() => mapReport({ title: "t", summary: "s", sections: [] }, [])).toThrow(
-      /non-empty/,
-    );
+    expect(d.kind).toBe("report");
+    expect(d.blocks).toEqual([{ type: "text", body: "real" }]);
+  });
+
+  it("rejects malformed deliverables", () => {
+    expect(() => mapDeliverable(null, [])).toThrow(ReasoningError);
+    expect(() => mapDeliverable({ summary: "s", blocks: [] }, [])).toThrow(/title/);
+    expect(() => mapDeliverable({ title: "t", blocks: [{}] }, [])).toThrow(/summary/);
+    expect(() => mapDeliverable({ title: "t", summary: "s", blocks: [] }, [])).toThrow(/non-empty/);
+    // All blocks invalid (image with no real id, text with no body) → no renderable blocks.
     expect(() =>
-      mapReport({ title: "t", summary: "s", sections: [{ heading: "h" }] }, []),
-    ).toThrow(/heading\/body/);
+      mapDeliverable({ title: "t", summary: "s", blocks: [{ type: "image", capabilityId: "x" }] }, []),
+    ).toThrow(/no renderable blocks/);
   });
 });
 
 describe("compactSourceData (fit purchased payloads into the model's context)", () => {
-  it("drops a Venice image's base64 data URL (no text-report source, and huge)", () => {
+  it("drops a Venice image's base64 but keeps kind + scene prompt (so the Manager can caption the panel)", () => {
     const out = compactSourceData({
       provider: "Venice",
       kind: "image",
-      prompt: "a cover illustration",
+      prompt: "comic panel 1: a SpaceX rocket on the launch pad at dawn",
       data: { imageDataUrl: "data:image/png;base64,".concat("A".repeat(50_000)), format: "png" },
-    }) as { data: Record<string, unknown> };
+    }) as { kind?: unknown; prompt?: unknown; data: Record<string, unknown> };
     expect(out.data).not.toHaveProperty("imageDataUrl");
     expect(out.data).toHaveProperty("format", "png");
+    // The base64 is gone, but the Manager still sees this is an image panel and what it depicts.
+    expect(out.kind).toBe("image");
+    expect(out.prompt).toBe("comic panel 1: a SpaceX rocket on the launch pad at dawn");
     expect(JSON.stringify(out).length).toBeLessThan(1_000);
   });
 
@@ -423,12 +555,15 @@ describe("StructuredReasoningAdapter (fake LLM — no network)", () => {
       objective: "gather",
       budget: "30000000",
       dependsOn: [],
-      capabilities: ["reasoning"],
+      // The Manager granted nothing here → all three (web-search included).
+      capabilities: ["reasoning", "web-search", "image"],
     });
-    // The goal + budget are actually handed to the LLM (reasoning is real).
+    // The goal + budget are actually handed to the LLM (reasoning is real), and
+    // the prompt states the current date so the model can spot stale knowledge.
     expect(calls[0]!.schemaName).toBe("org_plan");
     expect(calls[0]!.user).toContain("Launch brief");
     expect(calls[0]!.user).toContain(MISSION_BUDGET);
+    expect(calls[0]!.user).toMatch(/Today's date is \d{4}-\d{2}-\d{2}/);
   });
 
   it("planAgentActions threads upstream dependency findings into the prompt", async () => {
@@ -445,14 +580,19 @@ describe("StructuredReasoningAdapter (fake LLM — no network)", () => {
         {
           role: "Lead Analyst",
           objective: "map the landscape",
-          summary: "Gaming tokens lead on 7d momentum.",
+          deliverable: {
+            kind: "report",
+            title: "Landscape",
+            summary: "Gaming tokens lead on 7d momentum.",
+            blocks: [{ type: "text", heading: "Momentum", body: "Gaming tokens lead on 7d momentum." }],
+          },
         },
       ],
     });
 
     const prompt = calls[0]!.user;
-    // The downstream agent plans having SEEN its dependency's findings.
-    expect(prompt).toContain("Upstream findings you can build on");
+    // The downstream agent plans having SEEN its dependency's full deliverable.
+    expect(prompt).toContain("Upstream deliverables you can build on");
     expect(prompt).toContain("Lead Analyst");
     expect(prompt).toContain("Gaming tokens lead on 7d momentum.");
   });
@@ -523,24 +663,23 @@ describe("StructuredReasoningAdapter (fake LLM — no network)", () => {
     ).rejects.toThrow(ReasoningError);
   });
 
-  it("synthesizeReport injects the purchased payloads as cited sources", async () => {
+  it("composeDeliverable injects the purchased payloads as cited sources", async () => {
     const { llm, calls } = fakeLLM({
-      mission_report: {
+      deliverable: {
+        kind: "report",
         title: "Findings",
         summary: "From real data.",
-        sections: [
-          {
-            heading: "Trends",
-            body: "BTC momentum is up.",
-            sourceCapabilityIds: ["cap_7", "cap_invented"],
-          },
+        blocks: [
+          { type: "text", heading: "Trends", body: "BTC momentum is up.", cites: ["cap_7", "cap_invented"] },
         ],
       },
     });
     const adapter = new StructuredReasoningAdapter(llm);
 
-    const report = await adapter.synthesizeReport({
+    const d = await adapter.composeDeliverable({
       goal: "Research the NFT gaming market",
+      role: "Manager",
+      objective: "Compose the report",
       sources: [
         {
           capabilityId: "cap_7",
@@ -549,41 +688,104 @@ describe("StructuredReasoningAdapter (fake LLM — no network)", () => {
           data: { assets: [{ symbol: "BTC", priceUsd: 62572 }] },
         },
       ],
+      inputs: [],
     });
 
     // The actual purchased payload — not a description of it — is in the prompt,
     // keyed by the capabilityId the model must cite.
     const call = calls[0]!;
-    expect(call.schemaName).toBe("mission_report");
+    expect(call.schemaName).toBe("deliverable");
     expect(call.user).toContain("Research the NFT gaming market");
     expect(call.user).toContain("capabilityId=cap_7");
     expect(call.user).toContain('"priceUsd": 62572');
     expect(call.user).toContain('purchasedBy="Research Agent"');
 
     // Citations validated against the real sources (invented id dropped).
-    expect(report.title).toBe("Findings");
-    expect(report.sections[0]!.sourceCapabilityIds).toEqual(["cap_7"]);
+    expect(d.title).toBe("Findings");
+    expect(d.blocks[0]!.cites).toEqual(["cap_7"]);
+  });
+
+  it("threads INPUT deliverables (from other agents) into the prompt", async () => {
+    const { llm, calls } = fakeLLM({
+      deliverable: { kind: "comic", title: "T", summary: "s", blocks: [{ type: "text", body: "ok" }] },
+    });
+    const adapter = new StructuredReasoningAdapter(llm);
+    await adapter.composeDeliverable({
+      goal: "A comic about the SpaceX IPO",
+      role: "Manager",
+      objective: "assemble",
+      sources: [],
+      inputs: [
+        {
+          fromRole: "Research Agent",
+          objective: "gather facts",
+          deliverable: {
+            kind: "report",
+            title: "Facts",
+            summary: "SpaceX IPO priced at $X.",
+            blocks: [{ type: "text", heading: "Pricing", body: "SpaceX IPO priced at $X." }],
+          },
+        },
+      ],
+    });
+    const prompt = calls[0]!.user;
+    expect(prompt).toContain("INPUT DELIVERABLES");
+    expect(prompt).toContain("Research Agent");
+    expect(prompt).toContain("SpaceX IPO priced at $X.");
+  });
+
+  it("carries an image source forward as a valid image block (comic panel)", async () => {
+    const { llm } = fakeLLM({
+      deliverable: {
+        kind: "comic",
+        title: "SpaceX IPO — a comic",
+        summary: "One panel.",
+        blocks: [{ type: "image", caption: "Panel 1: liftoff", capabilityId: "cap_img" }],
+      },
+    });
+    const adapter = new StructuredReasoningAdapter(llm);
+    const d = await adapter.composeDeliverable({
+      goal: "Draw a SpaceX IPO comic",
+      role: "Illustrator",
+      objective: "draw it",
+      sources: [
+        {
+          capabilityId: "cap_img",
+          name: "Venice image — panel 1",
+          buyerRole: "Illustrator",
+          // The kind:image marker is what lets an image block cite it.
+          data: { kind: "image", prompt: "a rocket at dawn", data: { imageDataUrl: "data:…", format: "webp" } },
+        },
+      ],
+      inputs: [],
+    });
+    expect(d.kind).toBe("comic");
+    expect(d.blocks[0]).toEqual({ type: "image", capabilityId: "cap_img", caption: "Panel 1: liftoff" });
   });
 
   it("dedups identical source payloads so duplicates don't crowd the prompt or citations", async () => {
     const { llm, calls } = fakeLLM({
-      mission_report: {
+      deliverable: {
+        kind: "report",
         title: "T",
         summary: "s",
-        sections: [{ heading: "h", body: "b", sourceCapabilityIds: ["cap_a", "cap_dupe"] }],
+        blocks: [{ type: "text", heading: "h", body: "b", cites: ["cap_a", "cap_dupe"] }],
       },
     });
     const adapter = new StructuredReasoningAdapter(llm);
 
     // Three agents pulled the SAME cached dataset (byte-identical), plus one distinct.
     const aiMarkets = { coins: [{ id: "bittensor", market_cap: 2_050_951_668 }] };
-    const report = await adapter.synthesizeReport({
+    const d = await adapter.composeDeliverable({
       goal: "AI x crypto",
+      role: "Manager",
+      objective: "compose",
       sources: [
         { capabilityId: "cap_a", name: "AI markets", buyerRole: "Analyst", data: aiMarkets },
         { capabilityId: "cap_dupe", name: "AI markets", buyerRole: "Researcher", data: aiMarkets },
         { capabilityId: "cap_b", name: "Trending", buyerRole: "Writer", data: { trending: ["x"] } },
       ],
+      inputs: [],
     });
 
     const prompt = calls[0]!.user;
@@ -592,23 +794,26 @@ describe("StructuredReasoningAdapter (fake LLM — no network)", () => {
     expect(prompt).not.toContain("capabilityId=cap_dupe");
     expect(prompt).toContain("capabilityId=cap_b");
     // A citation to the dropped duplicate id is therefore not a known source.
-    expect(report.sections[0]!.sourceCapabilityIds).toEqual(["cap_a"]);
+    expect(d.blocks[0]!.cites).toEqual(["cap_a"]);
   });
 
-  it("compacts oversized payloads so the report prompt fits the context window", async () => {
+  it("compacts oversized payloads so the compose prompt fits the context window", async () => {
     const { llm, calls } = fakeLLM({
-      mission_report: {
+      deliverable: {
+        kind: "report",
         title: "Findings",
         summary: "ok",
-        sections: [{ heading: "h", body: "b", sourceCapabilityIds: ["cap_big"] }],
+        blocks: [{ type: "text", heading: "h", body: "b", cites: ["cap_big"] }],
       },
     });
     const adapter = new StructuredReasoningAdapter(llm);
 
     // A realistically huge purchased payload: long description + a big chart
     // series. Verbatim this would be hundreds of KB.
-    await adapter.synthesizeReport({
+    await adapter.composeDeliverable({
       goal: "Assess BTC",
+      role: "Manager",
+      objective: "compose",
       sources: [
         {
           capabilityId: "cap_big",
@@ -622,6 +827,7 @@ describe("StructuredReasoningAdapter (fake LLM — no network)", () => {
           },
         },
       ],
+      inputs: [],
     });
 
     const prompt = calls[0]!.user;
@@ -630,5 +836,20 @@ describe("StructuredReasoningAdapter (fake LLM — no network)", () => {
     // The citable number survived; the bulky description did not.
     expect(prompt).toContain('"usd": 62572');
     expect(prompt).not.toContain("lorem lorem");
+  });
+
+  it("deliverableToText flattens a deliverable for upstream context", () => {
+    const text = deliverableToText({
+      kind: "report",
+      title: "Title",
+      summary: "Sum.",
+      blocks: [
+        { type: "text", heading: "H", body: "Body." },
+        { type: "image", caption: "A panel" },
+      ] as never,
+    });
+    expect(text).toContain("Title — Sum.");
+    expect(text).toContain("H: Body.");
+    expect(text).toContain("[image: A panel]");
   });
 });
