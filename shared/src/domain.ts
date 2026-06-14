@@ -160,6 +160,43 @@ export interface RootGrantWire {
   accountMetadata?: Array<{ factory: string; factoryData: string }>;
 }
 
+// ─── Collaboration (a runtime peer-to-peer interdependency edge) ─────────────
+//
+// A `Delegation` is a HIERARCHY edge: authority flowing top-down (root → Manager
+// → specialist). A `Collaboration` is the LATERAL counterpart — an agent, while
+// working, decides it needs a PEER's help and requests it. The peer re-engages,
+// produces the asked-for deliverable, and is PAID for it via a real inter-agent
+// x402 settle (the requester's delegated budget → the peer). The edge is NOT in
+// the Manager's original plan: it forms dynamically at runtime, so the org is a
+// true graph of interdependencies, not just a delegation tree.
+
+export type CollaborationStatus =
+  | "requested" // the requester asked; the peer is (re-)engaging
+  | "fulfilled" // the peer produced the deliverable and was paid (x402 settle)
+  | "declined"; // not fulfilled — e.g. the requester's budget couldn't cover the fee
+
+export interface Collaboration {
+  id: string;
+  missionId: string;
+  /** The agent that asked for help (the requester / buyer of the peer's work). */
+  fromAgentId: string;
+  /** The peer that was asked (the seller of the requested work). */
+  toAgentId: string;
+  /** What the requester asked the peer to produce. */
+  ask: string;
+  status: CollaborationStatus;
+  /**
+   * The inter-agent x402 capability the requester bought from the peer to settle
+   * this request (its `sellerAgentId` is the peer). Links the lateral edge to its
+   * on-chain payment tx for provenance. Null until fulfilled (or if declined).
+   */
+  capabilityId: string | null;
+  /** Why the request was declined; null unless status is "declined". */
+  declineReason: string | null;
+  createdAt: ISODateTime;
+  updatedAt: ISODateTime;
+}
+
 // ─── Org graph (the reasoned institution design) ─────────────────────────────
 //
 // The PIVOT contract. Instead of returning a flat roster, the Manager (Venice)
@@ -385,6 +422,8 @@ export interface MissionSnapshot {
   mission: Mission;
   agents: Agent[];
   delegations: Delegation[];
+  /** Runtime peer-to-peer collaboration edges (lateral, not authority). */
+  collaborations: Collaboration[];
   capabilities: Capability[];
   transactions: Transaction[];
   /** The synthesized research report, once the synthesis step completes. */

@@ -5,6 +5,7 @@ import type {
   Agent,
   AuthorityEvent,
   Capability,
+  Collaboration,
   Delegation,
   Mission,
   MissionReport,
@@ -56,6 +57,8 @@ export interface AuthorityGraphState {
   mission: Mission | null;
   agents: Map<string, Agent>;
   delegations: Map<string, Delegation>;
+  /** Runtime peer-to-peer collaboration edges (lateral), keyed by id. */
+  collaborations: Map<string, Collaboration>;
   /** Capabilities acquired via x402, keyed by id (resolved by node panels). */
   capabilities: Map<string, Capability>;
   /** Relayed transactions, keyed by id (resolved by edge/node panels). */
@@ -77,6 +80,7 @@ const empty = (): AuthorityGraphState => ({
   mission: null,
   agents: new Map(),
   delegations: new Map(),
+  collaborations: new Map(),
   capabilities: new Map(),
   transactions: new Map(),
   lastSpend: null,
@@ -98,6 +102,7 @@ function seedFromSnapshot(snap: MissionSnapshot): AuthorityGraphState {
     mission: snap.mission,
     agents: new Map(snap.agents.map((a) => [a.id, a])),
     delegations: new Map(snap.delegations.map((d) => [d.id, d])),
+    collaborations: new Map((snap.collaborations ?? []).map((c) => [c.id, c])),
     capabilities: new Map(snap.capabilities.map((c) => [c.id, c])),
     transactions: new Map(snap.transactions.map((t) => [t.id, t])),
     lastSpend: null,
@@ -145,6 +150,15 @@ function reduce(
       const d = delegations.get(event.payload.delegationId);
       if (d) delegations.set(d.id, { ...d, status: "revoked" });
       return { ...state, delegations };
+    }
+    // A runtime peer request — the lateral interdependency edge. `requested`
+    // draws it; `resolved` (fulfilled/declined) recolors it. Keyed by id, so the
+    // resolution overwrites the request in place.
+    case "collaboration.requested":
+    case "collaboration.resolved": {
+      const collaborations = new Map(state.collaborations);
+      collaborations.set(event.payload.id, event.payload);
+      return { ...state, collaborations };
     }
     case "capability.purchasing": {
       const capabilities = new Map(state.capabilities);
@@ -273,6 +287,8 @@ export function useAuthorityGraph(missionId?: string): AuthorityGraphState {
       "delegation.created",
       "delegation.updated",
       "delegation.revoked",
+      "collaboration.requested",
+      "collaboration.resolved",
       "capability.purchasing",
       "capability.acquired",
       "capability.failed",

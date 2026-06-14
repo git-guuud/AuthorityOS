@@ -137,14 +137,34 @@ describe("OrchestrationEngine (mock ports)", () => {
       snap.capabilities.some((c) => c.ownerAgentId === risk.id && c.status === "failed"),
     ).toBe(true);
 
-    // 2 external buys (Lead web-search + Writer image) + 4 inter-agent work
-    // products (Lead, 2 Segments, Writer — the fired Risk Analyst is skipped) = 6
-    // acquired; 1 failed.
+    // 2 external buys (Lead web-search + Writer image)
+    //   + 1 RUNTIME peer request (the Writer buys a segment metric from a Segment
+    //     Specialist mid-run — a lateral interdependency, not in the plan)
+    //   + 4 trade-phase work products (Lead, 2 Segments, Writer — the fired Risk
+    //     Analyst is skipped)
+    //   = 7 acquired; 1 failed. Inter-agent settles (sellerAgentId != null) = 5.
     const acquired = snap.capabilities.filter((c) => c.status === "acquired");
     const failed = snap.capabilities.filter((c) => c.status === "failed");
-    expect(acquired).toHaveLength(6);
+    expect(acquired).toHaveLength(7);
     expect(failed).toHaveLength(1);
-    expect(snap.capabilities.filter((c) => c.sellerAgentId !== null)).toHaveLength(4);
+    expect(snap.capabilities.filter((c) => c.sellerAgentId !== null)).toHaveLength(5);
+
+    // The runtime collaboration edge formed and was fulfilled: the Synthesis
+    // Writer asked a Segment Specialist (an agent only spawned at runtime) for
+    // help, paid it via x402, and the edge resolved `fulfilled`.
+    expect(snap.collaborations).toHaveLength(1);
+    const collab = snap.collaborations[0]!;
+    const writer = snap.agents.find((a) => a.role === "Synthesis Writer")!;
+    expect(collab.fromAgentId).toBe(writer.id);
+    expect(snap.agents.find((a) => a.id === collab.toAgentId)!.role).toMatch(
+      /^Segment Specialist/,
+    );
+    expect(collab.status).toBe("fulfilled");
+    // Provenance: the edge links to the inter-agent capability that settled it.
+    expect(collab.capabilityId).not.toBeNull();
+    const settle = snap.capabilities.find((c) => c.id === collab.capabilityId)!;
+    expect(settle.sellerAgentId).toBe(collab.toAgentId);
+    expect(settle.ownerAgentId).toBe(writer.id);
   });
 
   it("relays authority in-flight: delegations go pending→active, txs submitted→confirmed", async () => {
@@ -357,6 +377,153 @@ describe("OrchestrationEngine (mock ports)", () => {
     expect(cap.status).toBe("acquired");
     const buyer = snap.agents.find((a) => a.role === "Buyer")!;
     expect(buyer.budget.remaining).toBe("0");
+  });
+
+  it("forms a runtime peer-request edge: the peer re-engages, is paid via x402, edge fulfilled", async () => {
+    const { store, events, log } = setup();
+    const ports = createMockPorts();
+    // Two independent nodes; the Helper finishes first (declared order), so when
+    // the Asker runs it can call on the Helper as a peer — a lateral edge the
+    // plan never declared (no dependsOn between them).
+    ports.reasoning.planOrg = ({ budget }) =>
+      Promise.resolve(
+        flatGraph(budget, [
+          { id: "helper", role: "Helper" },
+          { id: "asker", role: "Asker" },
+        ]),
+      );
+    ports.reasoning.planAgentActions = ({ agentRole }) => {
+      if (agentRole === "Asker") {
+        return Promise.resolve([
+          {
+            type: "request-from-peer" as const,
+            peerRole: "Helper",
+            ask: "Give me the one figure I'm missing.",
+          },
+          { type: "report-done" as const, summary: "Asker done" },
+        ]);
+      }
+      return Promise.resolve([
+        { type: "report-done" as const, summary: `${agentRole} done` },
+      ]);
+    };
+    const engine = new OrchestrationEngine({
+      store,
+      events,
+      ports,
+      clock: fixedClock,
+      ids: countingIds(),
+    });
+    const mission = newMission();
+    store.create(mission);
+
+    await engine.runMission(mission);
+
+    const snap = store.snapshot(mission.id)!;
+    const asker = snap.agents.find((a) => a.role === "Asker")!;
+    const helper = snap.agents.find((a) => a.role === "Helper")!;
+
+    // The lateral edge formed Asker → Helper and resolved fulfilled.
+    expect(snap.collaborations).toHaveLength(1);
+    const collab = snap.collaborations[0]!;
+    expect(collab.fromAgentId).toBe(asker.id);
+    expect(collab.toAgentId).toBe(helper.id);
+    expect(collab.status).toBe("fulfilled");
+    expect(collab.ask).toContain("figure");
+
+    // The fulfilment was a REAL inter-agent x402 settle: the Asker bought a
+    // capability whose seller is the Helper, and the edge links to it.
+    const settle = snap.capabilities.find((c) => c.id === collab.capabilityId)!;
+    expect(settle.ownerAgentId).toBe(asker.id);
+    expect(settle.sellerAgentId).toBe(helper.id);
+    expect(settle.status).toBe("acquired");
+    expect(settle.paymentTxId).not.toBeNull();
+
+    // Events: requested fires before resolved; resolved carries `fulfilled`.
+    const requested = log.find((e) => e.type === "collaboration.requested")!;
+    const resolved = log.find((e) => e.type === "collaboration.resolved")!;
+    expect(requested.seq).toBeLessThan(resolved.seq);
+    expect((resolved.payload as { status: string }).status).toBe("fulfilled");
+  });
+
+  it("declines a peer request the requester's budget can't cover (the cap bounds collaboration)", async () => {
+    const { store, events, log } = setup();
+    const ports = createMockPorts();
+    // The Asker holds less than the peer's flat fee (100000), so even though the
+    // Helper exists, the request can't settle — the budget-cap caveat bounds the
+    // lateral edge just as it bounds a direct buy.
+    ports.reasoning.planOrg = ({ budget }) =>
+      Promise.resolve({
+        summary: "[test] underfunded asker",
+        managerBudget: budget,
+        nodes: [
+          {
+            id: "helper",
+            role: "Helper",
+            objective: "Helper objective",
+            budget: "1000000",
+            dependsOn: [],
+            capabilities: ["reasoning"] as const,
+          },
+          {
+            id: "asker",
+            role: "Asker",
+            objective: "Asker objective",
+            budget: "50000", // < WORK_PRODUCT_PRICE (100000)
+            dependsOn: [],
+            capabilities: ["reasoning"] as const,
+          },
+        ],
+      });
+    ports.reasoning.planAgentActions = ({ agentRole }) => {
+      if (agentRole === "Asker") {
+        return Promise.resolve([
+          {
+            type: "request-from-peer" as const,
+            peerRole: "Helper",
+            ask: "Help me out.",
+          },
+          { type: "report-done" as const, summary: "Asker done" },
+        ]);
+      }
+      return Promise.resolve([
+        { type: "report-done" as const, summary: `${agentRole} done` },
+      ]);
+    };
+    const engine = new OrchestrationEngine({
+      store,
+      events,
+      ports,
+      clock: fixedClock,
+      ids: countingIds(),
+    });
+    const mission = newMission();
+    store.create(mission);
+
+    await engine.runMission(mission);
+
+    const snap = store.snapshot(mission.id)!;
+    const asker = snap.agents.find((a) => a.role === "Asker")!;
+    const helper = snap.agents.find((a) => a.role === "Helper")!;
+
+    // The edge was attempted but declined — no settle, with a reason.
+    expect(snap.collaborations).toHaveLength(1);
+    const collab = snap.collaborations[0]!;
+    expect(collab.status).toBe("declined");
+    expect(collab.capabilityId).toBeNull();
+    expect(collab.declineReason).toBeTruthy();
+
+    // No inter-agent capability was ever charged from the Asker to the Helper.
+    expect(
+      snap.capabilities.some(
+        (c) => c.ownerAgentId === asker.id && c.sellerAgentId === helper.id,
+      ),
+    ).toBe(false);
+    // The Asker spent nothing (the request never settled).
+    expect(asker.budget.spent).toBe("0");
+    // The mission still completed.
+    expect(snap.mission.status).toBe("completed");
+    expect(log.some((e) => e.type === "collaboration.resolved")).toBe(true);
   });
 
   it("synthesizes the mission report from the purchased payloads", async () => {
@@ -579,9 +746,13 @@ describe("OrchestrationEngine (mock ports)", () => {
     const risk = snap.agents.find((a) => a.role === "Budget Risk Analyst")!;
     const gate = snap.agents.find((a) => a.role === "Compliance Gate")!;
 
-    // One listing per seller; neither the fired Risk Analyst nor the gate listed.
+    // Listings: one per trade-phase seller (Lead, 2 Segments, Writer) PLUS one
+    // from the runtime peer request (a Segment Specialist listing its answer for
+    // the Writer). Neither the fired Risk Analyst nor the gate listed.
     const listed = log.filter((e) => e.type === "product.listed");
-    expect(listed).toHaveLength(4);
+    expect(listed).toHaveLength(5);
+    // Every lister is one of the four sellers (a Segment Specialist lists twice:
+    // once fulfilling the Writer's peer request, once selling to the Manager).
     expect(new Set(listed.map((e) => (e.payload as { agentId: string }).agentId))).toEqual(
       sellerIds,
     );
@@ -589,22 +760,33 @@ describe("OrchestrationEngine (mock ports)", () => {
     expect(listedIds.has(risk.id)).toBe(false);
     expect(listedIds.has(gate.id)).toBe(false);
 
-    // The Manager owns every work product; each carries the SELLER's agent id
-    // (the provenance the graph renders as money along the org edge).
-    const products = snap.capabilities.filter((c) => c.sellerAgentId !== null);
-    expect(products).toHaveLength(4);
-    for (const p of products) {
-      expect(p.ownerAgentId).toBe(manager.id);
+    // The Manager bought one work product from each of the four sellers; each
+    // carries the SELLER's agent id (the provenance the graph renders as money
+    // along the org edge). The runtime peer-request settle is owned by the
+    // Writer (the requester), not the Manager — counted separately below.
+    const managerProducts = snap.capabilities.filter(
+      (c) => c.sellerAgentId !== null && c.ownerAgentId === manager.id,
+    );
+    expect(managerProducts).toHaveLength(4);
+    for (const p of managerProducts) {
       expect(p.status).toBe("acquired");
       expect(p.price).toBe("100000"); // $0.10 each
       expect(p.paymentTxId).not.toBeNull();
       expect(sellerIds.has(p.sellerAgentId!)).toBe(true);
     }
+    // The fifth inter-agent settle is the Writer's runtime peer request.
+    const writerAgent = snap.agents.find((a) => a.role === "Synthesis Writer")!;
+    const peerSettle = snap.capabilities.filter(
+      (c) => c.sellerAgentId !== null && c.ownerAgentId === writerAgent.id,
+    );
+    expect(peerSettle).toHaveLength(1);
 
-    // Buyer-side accounting: the Manager's budget paid for all four.
+    // Buyer-side accounting: the Manager's budget paid for all four it bought.
     const managerAfter = snap.agents.find((a) => a.id === manager.id)!;
     expect(managerAfter.budget.spent).toBe("400000");
-    expect(new Set(managerAfter.capabilityIds)).toEqual(new Set(products.map((p) => p.id)));
+    expect(new Set(managerAfter.capabilityIds)).toEqual(
+      new Set(managerProducts.map((p) => p.id)),
+    );
 
     // Ordering: each listing precedes its purchase, and the whole trade phase
     // runs after the work drains and before synthesis.
@@ -614,7 +796,8 @@ describe("OrchestrationEngine (mock ports)", () => {
         e.type === "capability.acquired" &&
         (e.payload as { sellerAgentId: string | null }).sellerAgentId !== null,
     );
-    expect(acquiredProducts).toHaveLength(4);
+    // 4 trade-phase settles + 1 runtime peer-request settle.
+    expect(acquiredProducts).toHaveLength(5);
     expect(acquiredProducts[0]!.seq).toBeGreaterThan(firstListedSeq);
     const synthesizingSeq = log.find((e) => e.type === "report.synthesizing")!.seq;
     expect(acquiredProducts.at(-1)!.seq).toBeLessThan(synthesizingSeq);
@@ -691,13 +874,17 @@ describe("OrchestrationEngine (mock ports)", () => {
     expect(snap.mission.status).toBe("completed");
 
     const writer = snap.agents.find((a) => a.role === "Synthesis Writer")!;
-    // Neither the fired Writer nor the gate-fired Risk Analyst listed or sold;
-    // the Lead and its two Segment Specialists did.
+    // Neither the fired Writer nor the gate-fired Risk Analyst listed or sold to
+    // the Manager. The Lead and its two Segment Specialists did — plus ONE extra
+    // listing from a Segment Specialist fulfilling the Writer's runtime peer
+    // request (which the Writer made and paid for BEFORE it was fired) = 4.
     const listed = log.filter((e) => e.type === "product.listed");
     expect(listed.some((e) => (e.payload as { agentId: string }).agentId === writer.id)).toBe(
       false,
     );
-    expect(listed).toHaveLength(3);
+    expect(listed).toHaveLength(4);
+    // The fired Writer never SOLD (no capability has it as seller), even though
+    // it bought from a peer earlier.
     expect(snap.capabilities.some((c) => c.sellerAgentId === writer.id)).toBe(false);
     // The mission still shipped its report from the remaining purchased parts.
     expect(snap.report).not.toBeNull();

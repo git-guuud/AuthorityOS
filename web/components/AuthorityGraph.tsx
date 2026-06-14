@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
-import type { Agent, Delegation } from "@authorityos/shared";
+import type { Agent, Collaboration, Delegation } from "@authorityos/shared";
 import { COLORS, FONT_MONO } from "@/lib/theme";
 import type { FailurePulse, SpendPulse, TradePulse } from "@/lib/useAuthorityGraph";
 
@@ -97,6 +97,59 @@ function cubic(x1: number, y1: number, x2: number, y2: number): string {
 }
 
 /**
+ * The point where the line from a card's center toward `(tx, ty)` exits the
+ * card's bounding box — so a lateral edge emanates from the card's border rather
+ * than its hidden center.
+ */
+function borderPoint(
+  card: { x: number; y: number; h: number },
+  tx: number,
+  ty: number,
+): { x: number; y: number } {
+  const cx = card.x + W_CARD / 2;
+  const cy = card.y + card.h / 2;
+  const dx = tx - cx;
+  const dy = ty - cy;
+  if (dx === 0 && dy === 0) return { x: cx, y: cy };
+  const hw = W_CARD / 2;
+  const hh = card.h / 2;
+  const sx = dx === 0 ? Infinity : hw / Math.abs(dx);
+  const sy = dy === 0 ? Infinity : hh / Math.abs(dy);
+  const t = Math.min(sx, sy);
+  return { x: cx + dx * t, y: cy + dy * t };
+}
+
+/**
+ * A bowed quadratic path between two cards' borders — the bespoke shape for a
+ * LATERAL collaboration edge, kept clear of the straight vertical delegation
+ * edges. Returns the path plus the curve's apex (for a status label).
+ */
+function lateralPath(
+  from: { x: number; y: number; h: number },
+  to: { x: number; y: number; h: number },
+): { d: string; apex: { x: number; y: number } } {
+  const fc = { x: from.x + W_CARD / 2, y: from.y + from.h / 2 };
+  const tc = { x: to.x + W_CARD / 2, y: to.y + to.h / 2 };
+  const a1 = borderPoint(from, tc.x, tc.y);
+  const a2 = borderPoint(to, fc.x, fc.y);
+  const mx = (a1.x + a2.x) / 2;
+  const my = (a1.y + a2.y) / 2;
+  const dx = a2.x - a1.x;
+  const dy = a2.y - a1.y;
+  const len = Math.hypot(dx, dy) || 1;
+  // Perpendicular bow, consistent side, scaled with distance (capped).
+  const bow = Math.min(70, len * 0.22 + 20);
+  const nx = (-dy / len) * bow;
+  const ny = (dx / len) * bow;
+  const cxp = mx + nx;
+  const cyp = my + ny;
+  return {
+    d: `M${a1.x} ${a1.y} Q ${cxp} ${cyp} ${a2.x} ${a2.y}`,
+    apex: { x: (mx + cxp) / 2, y: (my + cyp) / 2 },
+  };
+}
+
+/**
  * Authority graph — the live org chart rendered as the AuthorityOS design's
  * bespoke SVG. Nodes are the root Smart Account + temporary agents; edges are
  * real ERC-7710 delegations. Spends pulse a cyan flow-dot along the feeding
@@ -106,6 +159,7 @@ function cubic(x1: number, y1: number, x2: number, y2: number): string {
 export function AuthorityGraph({
   agents,
   delegations,
+  collaborations,
   lastSpend,
   lastFailure,
   lastTrade,
@@ -115,6 +169,7 @@ export function AuthorityGraph({
 }: {
   agents: Map<string, Agent>;
   delegations: Map<string, Delegation>;
+  collaborations: Map<string, Collaboration>;
   lastSpend: SpendPulse | null;
   lastFailure: FailurePulse | null;
   lastTrade: TradePulse | null;
@@ -185,8 +240,8 @@ export function AuthorityGraph({
   const legend = [
     { c: COLORS.auth, t: "Authority / delegation" },
     { c: COLORS.spend, t: "Spend / payment" },
+    { c: COLORS.active, t: "Peer request (runtime)" },
     { c: COLORS.blocked, t: "Blocked / revoked" },
-    { c: COLORS.active, t: "Active / success" },
   ];
 
   const edgeActive = (from: string, to: string) =>
@@ -311,6 +366,29 @@ export function AuthorityGraph({
                   <feMergeNode in="SourceGraphic" />
                 </feMerge>
               </filter>
+              {/* Arrowheads for the lateral collaboration edges (peer requests). */}
+              <marker
+                id="agraph-collab-arrow"
+                viewBox="0 0 10 10"
+                refX="8"
+                refY="5"
+                markerWidth="6"
+                markerHeight="6"
+                orient="auto-start-reverse"
+              >
+                <path d="M0 0 L10 5 L0 10 z" fill={COLORS.active} />
+              </marker>
+              <marker
+                id="agraph-collab-arrow-declined"
+                viewBox="0 0 10 10"
+                refX="8"
+                refY="5"
+                markerWidth="6"
+                markerHeight="6"
+                orient="auto-start-reverse"
+              >
+                <path d="M0 0 L10 5 L0 10 z" fill={COLORS.blocked} />
+              </marker>
             </defs>
 
             {/* edges */}
@@ -448,6 +526,87 @@ export function AuthorityGraph({
                     </span>
                   </div>
                 </foreignObject>
+              );
+            })}
+
+            {/* lateral collaboration edges — runtime peer requests (a Writer
+                asking a peer for a stat the plan didn't anticipate). Drawn
+                between the delegation tree and the cards so the cards sit on top
+                of the edge ends. */}
+            {[...collaborations.values()].map((c) => {
+              const from = posById.get(c.fromAgentId);
+              const to = posById.get(c.toAgentId);
+              if (!from || !to) return null;
+              const { d, apex } = lateralPath(from, to);
+              const declined = c.status === "declined";
+              const fulfilled = c.status === "fulfilled";
+              const col = declined ? COLORS.blocked : COLORS.active;
+              const op = edgeActive(c.fromAgentId, c.toAgentId) ? 1 : 0.18;
+              const marker = declined
+                ? "url(#agraph-collab-arrow-declined)"
+                : "url(#agraph-collab-arrow)";
+              const label = declined ? "✕ declined" : fulfilled ? "✓ paid" : "↳ asked";
+              return (
+                <g key={c.id} style={{ opacity: op }}>
+                  <title>{`Peer request — ${c.ask}`}</title>
+                  <path
+                    id={`agraph-collab-${c.id}`}
+                    d={d}
+                    fill="none"
+                    stroke={col}
+                    strokeWidth={1.8}
+                    strokeLinecap="round"
+                    strokeDasharray={fulfilled ? undefined : "5 5"}
+                    markerEnd={marker}
+                    opacity={fulfilled ? 0.95 : 0.7}
+                  />
+                  {fulfilled && (
+                    <circle r={3} fill={col} filter="url(#agraph-glow)">
+                      <animateMotion
+                        dur="1.8s"
+                        repeatCount="indefinite"
+                        keyPoints="0;1"
+                        keyTimes="0;1"
+                        calcMode="linear"
+                      >
+                        <mpath href={`#agraph-collab-${c.id}`} />
+                      </animateMotion>
+                    </circle>
+                  )}
+                  <foreignObject
+                    x={apex.x - 44}
+                    y={apex.y - 11}
+                    width={88}
+                    height={22}
+                    style={{ overflow: "visible" }}
+                  >
+                    <div
+                      style={{
+                        display: "flex",
+                        justifyContent: "center",
+                        alignItems: "center",
+                        width: "100%",
+                        height: "100%",
+                      }}
+                    >
+                      <span
+                        style={{
+                          padding: "1px 6px",
+                          borderRadius: 6,
+                          background: "rgba(8,12,22,.86)",
+                          border: `1px solid ${declined ? "rgba(255,93,115,.45)" : "rgba(52,230,160,.4)"}`,
+                          color: col,
+                          fontFamily: FONT_MONO,
+                          fontSize: 9.5,
+                          fontWeight: 600,
+                          whiteSpace: "nowrap",
+                        }}
+                      >
+                        {label}
+                      </span>
+                    </div>
+                  </foreignObject>
+                </g>
               );
             })}
 

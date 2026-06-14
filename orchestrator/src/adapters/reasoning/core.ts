@@ -263,6 +263,26 @@ export const AGENT_ACTIONS_SCHEMA = {
             type: "object",
             additionalProperties: false,
             properties: {
+              type: { type: "string", enum: ["request-from-peer"] },
+              peerRole: {
+                type: "string",
+                description:
+                  "The exact `role` of an existing PEER (from the 'Peers you can call on' list) to ask for help " +
+                  "you can't produce alone. Only name a peer that is actually listed.",
+              },
+              ask: {
+                type: "string",
+                description:
+                  "What to ask the peer to produce — specific to your objective and the mission. The peer re-engages, " +
+                  "produces it, you pay it via x402 from your budget, and its work is folded into your deliverable.",
+              },
+            },
+            required: ["type", "peerRole", "ask"],
+          },
+          {
+            type: "object",
+            additionalProperties: false,
+            properties: {
               type: { type: "string", enum: ["report-done"] },
               summary: { type: "string" },
             },
@@ -581,6 +601,23 @@ export function mapAgentActions(
         });
         break;
       }
+      case "request-from-peer": {
+        // A runtime interdependency: ask a named peer for help. The engine
+        // resolves `peerRole` against the live agents and skips cleanly if no
+        // such peer exists, so a hallucinated role can't break the run.
+        if (typeof action.peerRole !== "string" || action.peerRole.trim().length === 0) {
+          break; // no peer named → drop the action
+        }
+        out.push({
+          type: "request-from-peer",
+          peerRole: action.peerRole,
+          ask:
+            typeof action.ask === "string" && action.ask.trim().length > 0
+              ? action.ask
+              : "Share what you found that's relevant to my objective.",
+        });
+        break;
+      }
       case "report-done": {
         out.push({
           type: "report-done",
@@ -883,7 +920,11 @@ const ACTIONS_SYSTEM =
   "and what you buy becomes a cited source (or a rendered image) in the final artifact. x402 is merely HOW " +
   'you pay on-chain; the `name` is a short product label, never the payment rail and never "x402". ' +
   "(2) spawn-subagent — redelegate part of your budget when the subtask deserves its own specialist. " +
-  "(3) report-done. Prefer 0–2 actions, then report done — UNLESS your objective is to produce a SERIES of " +
+  "(3) request-from-peer — when you need something a PEER already at work is better placed to produce (and it " +
+  "is listed under 'Peers you can call on'), ask THAT peer by its exact role: it re-engages to produce your " +
+  "ask, you pay it a small fee via x402 from your budget, and its work is folded into your deliverable. Use this " +
+  "for a genuine cross-agent dependency the plan didn't anticipate — not busywork. " +
+  "(4) report-done. Prefer 0–2 actions, then report done — UNLESS your objective is to produce a SERIES of " +
   "images (e.g. comic panels or a storyboard): then buy `image` once PER panel, each a distinct, sequential " +
   "scene (name them 'Panel 1', 'Panel 2', …) that keeps the SAME characters and art style across panels for " +
   "visual continuity and depicts the researched facts — typically 3–5 panels — then report done. Each " +
@@ -942,6 +983,7 @@ export class StructuredReasoningAdapter implements ReasoningPort {
     missionGoal,
     capabilities,
     dependencies,
+    peers,
   }: PlanAgentActionsInput): Promise<AgentAction[]> {
     // Thread upstream dependencies' findings in as context — so a downstream
     // agent plans having SEEN what it depends on, not blind.
@@ -951,6 +993,14 @@ export class StructuredReasoningAdapter implements ReasoningPort {
           dependencies
             .map((d) => `- ${d.role} (${d.objective}): ${deliverableToText(d.deliverable)}`)
             .join("\n") +
+          "\n"
+        : "";
+    // The peers this agent can call on at runtime (request-from-peer). Listing
+    // them by role is what lets the brain name a valid one when it needs help.
+    const peerBlock =
+      peers && peers.length > 0
+        ? "\nPeers you can call on (request-from-peer, by exact role):\n" +
+          peers.map((p) => `- ${p.role}: ${p.summary}`).join("\n") +
           "\n"
         : "";
     // The capabilities this node is allowed to buy (its OrgNode.capabilities);
@@ -968,6 +1018,7 @@ export class StructuredReasoningAdapter implements ReasoningPort {
         `Your delegated budget (opaque units): ${budget.allocated}\n` +
         `Venice capabilities you may buy: ${allowed.join(", ")}.\n` +
         upstream +
+        peerBlock +
         "Decide your actions — buy the capability that directly answers your objective and the mission.",
       schema: AGENT_ACTIONS_SCHEMA,
       schemaName: "agent_actions",

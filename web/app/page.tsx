@@ -109,6 +109,7 @@ export default function Home() {
     mission,
     agents,
     delegations,
+    collaborations,
     capabilities,
     transactions,
     lastSpend,
@@ -307,6 +308,7 @@ export default function Home() {
               <AuthorityGraph
                 agents={agents}
                 delegations={delegations}
+                collaborations={collaborations}
                 lastSpend={lastSpend}
                 lastFailure={lastFailure}
                 lastTrade={lastTrade}

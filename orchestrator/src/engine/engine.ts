@@ -27,6 +27,7 @@ import type {
   Capability,
   CapabilityFailure,
   Caveat,
+  Collaboration,
   Delegation,
   Deliverable,
   Mission,
@@ -129,6 +130,18 @@ const ROGUE_RETRY_NAME = "Venice reasoning";
  * amounts.
  */
 const WORK_PRODUCT_PRICE: TokenAmount = "100000";
+
+/**
+ * Hard ceiling on runtime peer requests one agent may make in a single run — a
+ * guardrail so a misbehaving brain can't make an agent fire off an unbounded
+ * fan of `request-from-peer` actions (each is a real x402 settle from its budget).
+ */
+const MAX_PEER_REQUESTS_PER_AGENT = 2;
+
+/** Normalize a role label to a comparison key (for resolving a peer by role). */
+function roleKey(role: string): string {
+  return role.toLowerCase().replace(/[^a-z0-9]+/g, "");
+}
 
 function makeBudget(allocated: TokenAmount, spent: TokenAmount = "0"): Budget {
   return {
@@ -469,6 +482,11 @@ export class OrchestrationEngine {
         deps,
         spawnOnDiscovery: node.spawnOnDiscovery,
         allowReasoningSpawn: true,
+        // Every worker finished so far is a peer this node can call on at runtime
+        // (a lateral interdependency the Manager didn't plan). Snapshot the list
+        // BEFORE this node runs so it can't (yet) request from things spawned later.
+        peers: [...completed],
+        allowPeerRequests: true,
       });
       nodeOutput.set(nodeId, result.output);
       completed.push({
@@ -509,11 +527,31 @@ export class OrchestrationEngine {
       spawnOnDiscovery?: OrgNode["spawnOnDiscovery"];
       /** Children don't spawn further (bounds the tree); only nodes do. */
       allowReasoningSpawn: boolean;
+      /** Peers this agent may call on via `request-from-peer` (lateral edges). */
+      peers: FinishedWorker[];
+      /** Children / peer-fulfilment passes can't request peers (bounds recursion). */
+      allowPeerRequests: boolean;
     },
   ): Promise<{ output: NodeOutput; children: FinishedWorker[] }> {
     const { ports, clock } = this.deps;
     const children: FinishedWorker[] = [];
+    // Deliverables this agent obtained from peers at runtime (request-from-peer),
+    // threaded into its own composition as additional inputs.
+    const peerInputs: DeliverableInput[] = [];
+    // The inter-agent capabilities those peer requests created — excluded from
+    // this agent's OWN sources at compose time, since the peer's work arrives as
+    // a clean INPUT deliverable (feeding both would double-count it).
+    const peerCapIds = new Set<string>();
+    let peerRequestCount = 0;
     let summary = "";
+
+    // Peers we'll actually advertise / resolve against: not this agent, still
+    // holding authority (a fired peer can't be paid).
+    const availablePeers = ctx.allowPeerRequests
+      ? ctx.peers.filter(
+          (p) => p.agent.id !== agent.id && !this.authorityRevoked(state, p.agent.id),
+        )
+      : [];
 
     const actions = await ports.reasoning.planAgentActions({
       agentRole: ctx.role,
@@ -525,6 +563,10 @@ export class OrchestrationEngine {
         role: d.role,
         objective: d.objective,
         deliverable: d.deliverable,
+      })),
+      peers: availablePeers.map((p) => ({
+        role: p.agent.role,
+        summary: p.summary || p.objective,
       })),
     });
 
@@ -560,6 +602,22 @@ export class OrchestrationEngine {
           break;
         }
 
+        case "request-from-peer": {
+          // A runtime interdependency: ask an existing peer for help the plan
+          // didn't anticipate. Bounded, and a no-op if the peer can't be resolved.
+          if (!ctx.allowPeerRequests) break;
+          if (peerRequestCount >= MAX_PEER_REQUESTS_PER_AGENT) break;
+          const peer = this.resolvePeer(availablePeers, action.peerRole, agent.id);
+          if (!peer) break; // hallucinated / fired / self — drop cleanly
+          peerRequestCount++;
+          const result = await this.requestFromPeer(state, agent, peer, action.ask);
+          if (result) {
+            peerInputs.push(result.input);
+            peerCapIds.add(result.capabilityId);
+          }
+          break;
+        }
+
         case "report-done":
           summary = action.summary;
           this.updateAgent(state, agent.id, { status: "idle" });
@@ -591,8 +649,9 @@ export class OrchestrationEngine {
     }
 
     // This agent composes its OWN deliverable from what it bought + the
-    // deliverables it received (its dependencies' + its children's) — the same
-    // recursive operation the Manager uses for the final artifact.
+    // deliverables it received (its dependencies', its children's, and any it
+    // obtained from peers at runtime) — the same recursive operation the Manager
+    // uses for the final artifact.
     const deliverable = await this.composeAgentDeliverable(
       state,
       agent,
@@ -601,6 +660,8 @@ export class OrchestrationEngine {
       summary,
       ctx.deps,
       children,
+      peerInputs,
+      peerCapIds,
     );
 
     const output: NodeOutput = { role: ctx.role, objective: ctx.objective, summary, data, deliverable };
@@ -667,6 +728,8 @@ export class OrchestrationEngine {
       budget: agent.budget,
       deps,
       allowReasoningSpawn: false,
+      peers: [],
+      allowPeerRequests: false,
     });
     return result.output;
   }
@@ -700,6 +763,127 @@ export class OrchestrationEngine {
       caveats: [{ type: "budget-cap", description: `${role} budget`, value: budget }],
       redelegate: true, // subset of the parent's own authority
     });
+  }
+
+  /**
+   * Resolve a `request-from-peer` action's `peerRole` to an actual finished
+   * worker. Matches on a normalized role key (exact first, then prefix), never
+   * the requester itself. Returns null for a role nobody has — a hallucinated
+   * peer is dropped, not an error.
+   */
+  private resolvePeer(
+    peers: FinishedWorker[],
+    peerRole: string,
+    selfId: string,
+  ): FinishedWorker | null {
+    const want = roleKey(peerRole);
+    if (want.length === 0) return null;
+    const candidates = peers.filter((p) => p.agent.id !== selfId);
+    return (
+      candidates.find((p) => roleKey(p.agent.role) === want) ??
+      candidates.find((p) => roleKey(p.agent.role).startsWith(want)) ??
+      candidates.find((p) => want.startsWith(roleKey(p.agent.role))) ??
+      null
+    );
+  }
+
+  /**
+   * Execute a runtime peer request (`request-from-peer`) — the LATERAL,
+   * dynamically-formed interdependency that makes the org a true graph rather
+   * than a delegation tree:
+   *
+   *   1. Record the collaboration edge as `requested` (it appears in the graph).
+   *   2. Enforce the requester's budget cap UP FRONT: if it can't cover the
+   *      peer's flat fee from its remaining delegated budget, the request is
+   *      `declined` (the same ERC-7710 caveat that bounds buys bounds collaboration).
+   *   3. The peer RE-ENGAGES — a bounded fulfilment pass on the ask (it may buy
+   *      one capability from its OWN budget, but never spawns and never chains
+   *      further peer requests), producing a fresh deliverable.
+   *   4. The peer lists that work and the requester BUYS it — a real inter-agent
+   *      x402 settle (requester's budget → the peer), the same path the trade
+   *      phase uses. The resulting capability is the edge's on-chain provenance.
+   *
+   * Returns the peer's deliverable (threaded into the requester's composition)
+   * and the capability id of the settle, or null if the request didn't complete.
+   */
+  private async requestFromPeer(
+    state: MissionState,
+    requester: Agent,
+    peer: FinishedWorker,
+    ask: string,
+  ): Promise<{ input: DeliverableInput; capabilityId: string } | null> {
+    // A revoked requester can't pay; a revoked peer can't be paid.
+    if (this.authorityRevoked(state, requester.id)) return null;
+    if (this.authorityRevoked(state, peer.agent.id)) return null;
+
+    const collab = this.addCollaboration(state, {
+      fromAgentId: requester.id,
+      toAgentId: peer.agent.id,
+      ask,
+    });
+
+    // Budget-cap guardrail, up front: the requester must afford the peer's fee.
+    const buyer = state.agents.get(requester.id)!;
+    if (BigInt(buyer.budget.remaining) < BigInt(WORK_PRODUCT_PRICE)) {
+      this.resolveCollaboration(state, collab.id, {
+        status: "declined",
+        declineReason:
+          `${requester.role} couldn't cover the peer's fee from its remaining ` +
+          `delegated budget (${buyer.budget.remaining}) — bounded by its budget-cap caveat`,
+      });
+      return null;
+    }
+
+    // The peer re-engages: a bounded fulfilment pass on the ask. Its own prior
+    // output is threaded back in as context so it builds on what it already did.
+    // Flip it back to `working` so the re-engagement is visible in the live graph
+    // (its `report-done` returns it to `idle`).
+    this.updateAgent(state, peer.agent.id, { status: "working" });
+    const peerAgent = state.agents.get(peer.agent.id)!;
+    const priorOutput: NodeOutput = {
+      role: peerAgent.role,
+      objective: peer.objective,
+      summary: peer.summary,
+      data: this.nodeData(state, peerAgent.id),
+      deliverable: peer.deliverable,
+    };
+    const fulfilment = await this.runNodeWork(state, peerAgent, {
+      role: peerAgent.role,
+      objective: ask,
+      budget: state.agents.get(peerAgent.id)!.budget,
+      deps: [priorOutput],
+      allowReasoningSpawn: false,
+      peers: [],
+      allowPeerRequests: false,
+    });
+
+    // The peer lists its answer; the requester buys it (real inter-agent x402).
+    const cap = await this.sellWorkProduct(state, requester, state.agents.get(peerAgent.id)!, {
+      name: `${peerAgent.role} → ${requester.role} (requested)`,
+      objective: ask,
+      summary: fulfilment.output.summary,
+      deliverable: fulfilment.output.deliverable,
+    });
+    if (!cap) {
+      this.resolveCollaboration(state, collab.id, {
+        status: "declined",
+        declineReason: `the inter-agent x402 settle to the ${peerAgent.role} did not complete`,
+      });
+      return null;
+    }
+
+    this.resolveCollaboration(state, collab.id, {
+      status: "fulfilled",
+      capabilityId: cap.id,
+    });
+    return {
+      input: {
+        fromRole: peerAgent.role,
+        objective: ask,
+        deliverable: fulfilment.output.deliverable,
+      },
+      capabilityId: cap.id,
+    };
   }
 
   /**
@@ -740,14 +924,24 @@ export class OrchestrationEngine {
     return cap ? compactSourceData(state.capabilityData.get(cap.id) ?? null) : null;
   }
 
-  /** An agent's own purchased capabilities, as composition sources (with provenance). */
-  private agentSources(state: MissionState, agentId: string): ReportSource[] {
+  /**
+   * An agent's own purchased capabilities, as composition sources (with
+   * provenance). `excludeIds` drops capabilities whose payload arrives by another
+   * route (e.g. a peer-request settle whose deliverable is threaded as a clean
+   * input deliverable instead) so the same work isn't double-fed to the model.
+   */
+  private agentSources(
+    state: MissionState,
+    agentId: string,
+    excludeIds?: Set<string>,
+  ): ReportSource[] {
     return [...state.capabilities.values()]
       .filter(
         (c) =>
           c.ownerAgentId === agentId &&
           c.status === "acquired" &&
-          state.capabilityData.has(c.id),
+          state.capabilityData.has(c.id) &&
+          !excludeIds?.has(c.id),
       )
       .map((c) => ({
         capabilityId: c.id,
@@ -771,8 +965,12 @@ export class OrchestrationEngine {
     summary: string,
     deps: NodeOutput[],
     children: FinishedWorker[],
+    peerInputs: DeliverableInput[] = [],
+    peerCapIds?: Set<string>,
   ): Promise<Deliverable> {
-    const sources = this.agentSources(state, agent.id);
+    // Peer-request settles arrive as `peerInputs` (clean deliverables), so drop
+    // their capability payloads from this agent's raw sources to avoid double-feeding.
+    const sources = this.agentSources(state, agent.id, peerCapIds);
     const inputs: DeliverableInput[] = [
       ...deps.map((d) => ({ fromRole: d.role, objective: d.objective, deliverable: d.deliverable })),
       ...children.map((c) => ({
@@ -780,6 +978,7 @@ export class OrchestrationEngine {
         objective: c.objective,
         deliverable: c.deliverable,
       })),
+      ...peerInputs,
     ];
     if (sources.length === 0 && inputs.length === 0) {
       return textDeliverable(role, objective, summary);
@@ -817,70 +1016,94 @@ export class OrchestrationEngine {
     manager: Agent,
     workers: FinishedWorker[],
   ): Promise<void> {
-    const { ports, clock } = this.deps;
+    const { clock } = this.deps;
 
     for (const { agent, objective, summary, deliverable } of workers) {
       const seller = state.agents.get(agent.id);
       // A fired (revoked) agent doesn't get paid — its authority is gone.
       if (!seller || this.authorityRevoked(state, seller.id)) continue;
-
-      const name = `${seller.role} — findings`;
-      // The work product: the specialist's own findings, plus the purchased
-      // payloads they were built from (with their capability ids, so even the
-      // resold data keeps its provenance).
-      const content = {
-        product: name,
-        seller: seller.role,
+      await this.sellWorkProduct(state, manager, seller, {
+        name: `${seller.role} — findings`,
         objective,
-        findings: summary,
-        // The specialist's composed deliverable (its actual work product) travels
-        // with the listing, so a buyer gets the structured artifact, not a blurb.
+        summary,
         deliverable,
-        purchasedSources: seller.capabilityIds
-          .map((id) => state.capabilities.get(id))
-          .filter((c): c is Capability => !!c && c.status === "acquired")
-          .map((c) => ({
-            capabilityId: c.id,
-            name: c.name,
-            // Compact the resold payload (same shrink as report synthesis): a raw
-            // Venice payload (e.g. an image data URL or a long web-search answer)
-            // is large enough that several would exceed the marketplace's
-            // request-body limit (HTTP 413) — the citable essentials survive.
-            data: compactSourceData(state.capabilityData.get(c.id) ?? null),
-          })),
-      };
-
-      try {
-        const listing = await ports.payment.listWorkProduct({
-          missionId: state.mission.id,
-          sellerAddress: requireAddress(seller),
-          name,
-          description: `Work product sold by the ${seller.role}: ${objective}`,
-          price: WORK_PRODUCT_PRICE,
-          content,
-        });
-        this.publish(state, "product.listed", {
-          agentId: seller.id,
-          name,
-          price: listing.price,
-          endpoint: listing.endpoint,
-        });
-        await clock.sleep(300);
-
-        // The Manager buys it — a real x402 settle between agents.
-        await this.buyCapability(state, manager, {
-          name,
-          endpoint: listing.endpoint,
-          price: listing.price,
-          sellerAgentId: seller.id,
-        });
-      } catch (err) {
-        console.warn(
-          `[engine] work-product trade failed for ${seller.role} (mission continues):`,
-          err,
-        );
-      }
+      });
       await clock.sleep(300);
+    }
+  }
+
+  /**
+   * One agent SELLS a work product to another via a real x402 settle — the
+   * shared mechanic behind both the Manager's trade phase and a runtime
+   * `request-from-peer`. The seller lists `{findings, deliverable, +its purchased
+   * sources for provenance}` on the marketplace with a `payTo` it controls; the
+   * buyer purchases it through the SAME budget-capped {@link buyCapability} path,
+   * so the redemption chain still roots at the user's EOA and the buyer's
+   * caveat still bounds the spend — but the settle pays the selling agent.
+   * Resilient: a failed listing/purchase is logged and returns null (the caller
+   * continues); a successful buy returns the acquired Capability.
+   */
+  private async sellWorkProduct(
+    state: MissionState,
+    buyer: Agent,
+    seller: Agent,
+    opts: { name: string; objective: string; summary: string; deliverable: Deliverable },
+  ): Promise<Capability | null> {
+    const { ports, clock } = this.deps;
+    // Re-read the seller so its `capabilityIds` reflect anything it just bought
+    // (a peer fulfilment pass may have purchased a fresh capability for the ask).
+    const sellerNow = state.agents.get(seller.id) ?? seller;
+    const content = {
+      product: opts.name,
+      seller: sellerNow.role,
+      objective: opts.objective,
+      findings: opts.summary,
+      // The composed deliverable (its actual work product) travels with the
+      // listing, so a buyer gets the structured artifact, not a blurb.
+      deliverable: opts.deliverable,
+      purchasedSources: sellerNow.capabilityIds
+        .map((id) => state.capabilities.get(id))
+        .filter((c): c is Capability => !!c && c.status === "acquired")
+        .map((c) => ({
+          capabilityId: c.id,
+          name: c.name,
+          // Compact the resold payload (same shrink as report synthesis): a raw
+          // Venice payload (e.g. an image data URL or a long web-search answer)
+          // could otherwise exceed the marketplace's request-body limit (HTTP 413).
+          data: compactSourceData(state.capabilityData.get(c.id) ?? null),
+        })),
+    };
+
+    try {
+      const listing = await ports.payment.listWorkProduct({
+        missionId: state.mission.id,
+        sellerAddress: requireAddress(sellerNow),
+        name: opts.name,
+        description: `Work product sold by the ${sellerNow.role}: ${opts.objective}`,
+        price: WORK_PRODUCT_PRICE,
+        content,
+      });
+      this.publish(state, "product.listed", {
+        agentId: sellerNow.id,
+        name: opts.name,
+        price: listing.price,
+        endpoint: listing.endpoint,
+      });
+      await clock.sleep(300);
+
+      // The buyer purchases it — a real x402 settle between agents.
+      return await this.buyCapability(state, buyer, {
+        name: opts.name,
+        endpoint: listing.endpoint,
+        price: listing.price,
+        sellerAgentId: sellerNow.id,
+      });
+    } catch (err) {
+      console.warn(
+        `[engine] work-product sale failed (${sellerNow.role} → ${buyer.role}; mission continues):`,
+        err,
+      );
+      return null;
     }
   }
 
@@ -1180,7 +1403,7 @@ export class OrchestrationEngine {
     state: MissionState,
     agent: Agent,
     action: { name: string; endpoint: string; price: TokenAmount; sellerAgentId?: string },
-  ): Promise<void> {
+  ): Promise<Capability | null> {
     const { ports, clock, ids } = this.deps;
     const now = clock.now();
     const buyer = state.agents.get(agent.id)!;
@@ -1199,7 +1422,7 @@ export class OrchestrationEngine {
         delegationId: inbound?.id ?? null,
         caveat: null,
       });
-      return;
+      return null;
     }
 
     // Budget-ceiling guardrail. The agent's delegated authority carries an
@@ -1220,7 +1443,7 @@ export class OrchestrationEngine {
         delegationId: inbound?.id ?? null,
         caveat: inbound?.caveats.find((c) => c.type === "budget-cap") ?? null,
       });
-      return;
+      return null;
     }
 
     const cap: Capability = {
@@ -1279,6 +1502,7 @@ export class OrchestrationEngine {
       amount: receipt.price,
       reason: `x402: ${action.name}`,
     });
+    return acquired;
   }
 
   // ─── Store + event helpers (keep persistence and stream in lockstep) ─────────
@@ -1356,6 +1580,46 @@ export class OrchestrationEngine {
     };
     state.delegations.set(delegationId, updated);
     this.publish(state, "delegation.updated", updated);
+  }
+
+  /** Record a runtime peer-request edge as `requested` (it appears in the graph). */
+  private addCollaboration(
+    state: MissionState,
+    partial: Pick<Collaboration, "fromAgentId" | "toAgentId" | "ask">,
+  ): Collaboration {
+    const now = this.deps.clock.now();
+    const collaboration: Collaboration = {
+      ...partial,
+      id: this.deps.ids.next("collab"),
+      missionId: state.mission.id,
+      status: "requested",
+      capabilityId: null,
+      declineReason: null,
+      createdAt: now,
+      updatedAt: now,
+    };
+    state.collaborations.set(collaboration.id, collaboration);
+    this.publish(state, "collaboration.requested", collaboration);
+    return collaboration;
+  }
+
+  /** Resolve a peer-request edge — `fulfilled` (peer paid) or `declined`. */
+  private resolveCollaboration(
+    state: MissionState,
+    collaborationId: string,
+    patch: { status: "fulfilled" | "declined"; capabilityId?: string; declineReason?: string },
+  ): void {
+    const existing = state.collaborations.get(collaborationId);
+    if (!existing) return;
+    const updated: Collaboration = {
+      ...existing,
+      status: patch.status,
+      capabilityId: patch.capabilityId ?? existing.capabilityId,
+      declineReason: patch.declineReason ?? existing.declineReason,
+      updatedAt: this.deps.clock.now(),
+    };
+    state.collaborations.set(collaborationId, updated);
+    this.publish(state, "collaboration.resolved", updated);
   }
 
   private recordTx(state: MissionState, receipt: TxReceipt): Transaction {

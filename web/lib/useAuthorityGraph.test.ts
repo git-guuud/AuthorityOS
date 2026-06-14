@@ -3,6 +3,7 @@ import type {
   Agent,
   AuthorityEvent,
   Capability,
+  Collaboration,
   Delegation,
   Mission,
   MissionSnapshot,
@@ -113,6 +114,7 @@ function snapshot(p: Partial<MissionSnapshot> = {}): MissionSnapshot {
     mission: mission(),
     agents: [],
     delegations: [],
+    collaborations: [],
     capabilities: [],
     transactions: [],
     report: null,
@@ -173,6 +175,58 @@ describe("reduceAuthorityEvent", () => {
     it("ignores a revoke for an unknown delegation", () => {
       const s = reduce(emptyAuthorityGraphState(), event("delegation.revoked", { delegationId: "nope" }, 1));
       expect(s.delegations.size).toBe(0);
+    });
+  });
+
+  describe("collaborations (runtime peer-request edges)", () => {
+    const collab = (p: Partial<Collaboration> & Pick<Collaboration, "id">): Collaboration => ({
+      missionId: MISSION_ID,
+      fromAgentId: "a1",
+      toAgentId: "a2",
+      ask: "Give me the figure I'm missing.",
+      status: "requested",
+      capabilityId: null,
+      declineReason: null,
+      createdAt: AT,
+      updatedAt: AT,
+      ...p,
+    });
+
+    it("adds a requested edge, then resolves it in place (same id)", () => {
+      let s = reduce(
+        emptyAuthorityGraphState(),
+        event("collaboration.requested", collab({ id: "c1" }), 1),
+      );
+      expect(s.collaborations.get("c1")?.status).toBe("requested");
+
+      s = reduce(
+        s,
+        event(
+          "collaboration.resolved",
+          collab({ id: "c1", status: "fulfilled", capabilityId: "cap1" }),
+          2,
+        ),
+      );
+      expect(s.collaborations.size).toBe(1);
+      expect(s.collaborations.get("c1")?.status).toBe("fulfilled");
+      expect(s.collaborations.get("c1")?.capabilityId).toBe("cap1");
+    });
+
+    it("records a declined resolution", () => {
+      let s = reduce(
+        emptyAuthorityGraphState(),
+        event("collaboration.requested", collab({ id: "c1" }), 1),
+      );
+      s = reduce(
+        s,
+        event(
+          "collaboration.resolved",
+          collab({ id: "c1", status: "declined", declineReason: "over budget" }),
+          2,
+        ),
+      );
+      expect(s.collaborations.get("c1")?.status).toBe("declined");
+      expect(s.collaborations.get("c1")?.declineReason).toBe("over budget");
     });
   });
 

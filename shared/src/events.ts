@@ -10,6 +10,7 @@
 import type {
   Agent,
   Capability,
+  Collaboration,
   Delegation,
   Mission,
   MissionReport,
@@ -25,6 +26,8 @@ export type AuthorityEventType =
   | "delegation.created"
   | "delegation.updated"
   | "delegation.revoked"
+  | "collaboration.requested"
+  | "collaboration.resolved"
   | "capability.purchasing"
   | "capability.acquired"
   | "capability.failed"
@@ -53,6 +56,13 @@ export type AuthorityEvent =
   | BaseEvent<"delegation.created", Delegation>
   | BaseEvent<"delegation.updated", Delegation>
   | BaseEvent<"delegation.revoked", { delegationId: string }>
+  /**
+   * An agent asked a PEER for help at runtime (a lateral interdependency that
+   * was NOT in the Manager's plan). The edge appears in the graph as `requested`.
+   */
+  | BaseEvent<"collaboration.requested", Collaboration>
+  /** The peer request resolved — `fulfilled` (peer paid via x402) or `declined`. */
+  | BaseEvent<"collaboration.resolved", Collaboration>
   | BaseEvent<"capability.purchasing", Capability>
   | BaseEvent<"capability.acquired", Capability>
   /** A purchase blocked by the budget-cap guardrail (status: "failed"). */

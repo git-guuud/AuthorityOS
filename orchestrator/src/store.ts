@@ -2,6 +2,7 @@ import type {
   Agent,
   AuthorityEvent,
   Capability,
+  Collaboration,
   Delegation,
   Mission,
   MissionReport,
@@ -23,6 +24,8 @@ export interface MissionState {
   mission: Mission;
   agents: Map<string, Agent>;
   delegations: Map<string, Delegation>;
+  /** Runtime peer-to-peer collaboration edges (lateral, not authority). */
+  collaborations: Map<string, Collaboration>;
   capabilities: Map<string, Capability>;
   transactions: Map<string, Transaction>;
   /**
@@ -52,6 +55,7 @@ export class Store {
       mission,
       agents: new Map(),
       delegations: new Map(),
+      collaborations: new Map(),
       capabilities: new Map(),
       transactions: new Map(),
       capabilityData: new Map(),
@@ -93,6 +97,7 @@ export class Store {
       mission: s.mission,
       agents: [...s.agents.values()],
       delegations: [...s.delegations.values()],
+      collaborations: [...s.collaborations.values()],
       capabilities: [...s.capabilities.values()],
       transactions: [...s.transactions.values()],
       report: s.report,

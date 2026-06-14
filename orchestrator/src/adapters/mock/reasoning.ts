@@ -104,6 +104,7 @@ export class MockReasoningAdapter implements ReasoningPort {
     budget,
     missionGoal,
     dependencies,
+    peers,
   }: PlanAgentActionsInput): Promise<AgentAction[]> {
     const goal = missionGoal ?? "the mission";
 
@@ -152,9 +153,22 @@ export class MockReasoningAdapter implements ReasoningPort {
     // The Synthesis Writer builds on its dependencies — proof the DAG threads
     // upstream output downstream (it plans having SEEN the Lead's findings) — and
     // buys a Venice IMAGE for the artifact's cover (the second gateway endpoint).
+    // It also forms a RUNTIME interdependency: it asks a Segment Specialist (an
+    // agent that exists only because the Lead spawned it on discovery — in NO
+    // plan) for the standout metric of its segment, paying it via x402. That
+    // lateral edge is the institution wiring itself up dynamically, not just the
+    // delegation hierarchy.
     if (agentRole === "Synthesis Writer") {
       const n = dependencies?.length ?? 0;
+      const peer =
+        peers?.find((p) => p.role.startsWith("Segment Specialist"))?.role ??
+        "Segment Specialist 1";
       return [
+        {
+          type: "request-from-peer",
+          peerRole: peer,
+          ask: "Share the single standout metric for your segment so I can feature it in the launch brief.",
+        },
         {
           type: "buy-capability",
           name: "Venice image — cover illustration",
@@ -167,7 +181,7 @@ export class MockReasoningAdapter implements ReasoningPort {
         },
         {
           type: "report-done",
-          summary: `[MOCK] Brief drafted from ${n} upstream finding(s); cover illustration generated.`,
+          summary: `[MOCK] Brief drafted from ${n} upstream finding(s) + a peer's segment metric; cover illustration generated.`,
         },
       ];
     }

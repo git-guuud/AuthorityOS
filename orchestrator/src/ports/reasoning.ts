@@ -47,6 +47,20 @@ export type AgentAction =
       /** Budget redelegated to the new sub-agent. */
       budget: TokenAmount;
     }
+  | {
+      /**
+       * Ask a PEER agent (one that already exists in the mission) for help —
+       * a lateral interdependency formed at RUNTIME, not in the Manager's plan.
+       * The peer re-engages to produce the ask and is paid via a real inter-agent
+       * x402 settle from this agent's delegated budget. The peer's deliverable is
+       * threaded back as additional context for this agent's own composition.
+       */
+      type: "request-from-peer";
+      /** The `role` of an existing peer to call on (matched against live agents). */
+      peerRole: string;
+      /** What to ask the peer to produce. */
+      ask: string;
+    }
   | { type: "report-done"; summary: string };
 
 /**
@@ -63,6 +77,19 @@ export interface DependencyOutput {
   objective: string;
   /** The deliverable it produced, so this node can build on it. */
   deliverable: Deliverable;
+}
+
+/**
+ * A peer this agent could call on at runtime via `request-from-peer` — an agent
+ * already at work in the mission (a sibling, an upstream node, or a runtime-grown
+ * sub-agent). The brain picks one by `role` when it decides it needs help that
+ * isn't in its own plan.
+ */
+export interface PeerSummary {
+  /** The peer's role — the handle a `request-from-peer` action names. */
+  role: string;
+  /** One line on what the peer is responsible for / has produced so far. */
+  summary: string;
 }
 
 export interface PlanAgentActionsInput {
@@ -85,6 +112,12 @@ export interface PlanAgentActionsInput {
    * plans with that context in hand. Empty for a node with no dependencies.
    */
   dependencies?: DependencyOutput[];
+  /**
+   * Peers already at work in the mission that this agent may call on via
+   * `request-from-peer` (a runtime interdependency, not in the plan). Empty when
+   * there is no one to ask yet.
+   */
+  peers?: PeerSummary[];
 }
 
 /**

@@ -58,6 +58,24 @@ function describe(
       };
     case "delegation.revoked":
       return { tone: "revoke", title: "Delegation revoked" };
+    case "collaboration.requested":
+      return {
+        tone: "active",
+        title: `${roleOf(event.payload.fromAgentId)} asked ${roleOf(event.payload.toAgentId)} for help`,
+        detail: event.payload.ask,
+      };
+    case "collaboration.resolved":
+      return event.payload.status === "fulfilled"
+        ? {
+            tone: "active",
+            title: `${roleOf(event.payload.toAgentId)} helped ${roleOf(event.payload.fromAgentId)}`,
+            detail: "peer paid via x402 — a runtime interdependency",
+          }
+        : {
+            tone: "revoke",
+            title: `Peer request declined`,
+            detail: event.payload.declineReason ?? "not fulfilled",
+          };
     case "capability.purchasing":
       return { tone: "spend", title: `Buying ${event.payload.name}`, detail: usdc(event.payload.price) };
     case "capability.acquired":
