@@ -164,6 +164,62 @@ export function resolveSources(
   });
 }
 
+/** A generated image the report illustrates with, traced to its x402 settle. */
+export interface ReportImage {
+  /** Capability id it was bought as (React key + provenance). */
+  id: string;
+  /** Capability display name, e.g. "Venice image — cover illustration". */
+  name: string;
+  /** base64 `data:` URL of the generated Venice image. */
+  url: string;
+  /** The x402 settle that paid for it (one click from BaseScan). */
+  tx: LedgerTxRef | null;
+}
+
+/**
+ * Resolve the renderable images among a section's cited capability ids — a Venice
+ * `image` capability carries its generated picture as a data URL. Used to
+ * illustrate the report (per-section visuals) and the markdown export; each image
+ * stays one click from the on-chain settle that bought it.
+ */
+export function resolveImages(
+  capabilityIds: string[],
+  capabilities: ReadonlyMap<string, Capability>,
+  transactions: ReadonlyMap<string, Transaction>,
+): ReportImage[] {
+  return capabilityIds.flatMap((id) => {
+    const cap = capabilities.get(id);
+    if (!cap?.imageDataUrl) return [];
+    return [
+      { id, name: cap.name, url: cap.imageDataUrl, tx: txRef(cap.paymentTxId, transactions) },
+    ];
+  });
+}
+
+/**
+ * Every generated image purchased in the mission, oldest first — the fallback
+ * pool for a cover when the report's brain didn't explicitly cite an image in a
+ * section (the artifact stays illustrated as long as ANY image was bought).
+ */
+export function missionImages(
+  capabilities: ReadonlyMap<string, Capability>,
+  transactions: ReadonlyMap<string, Transaction>,
+): ReportImage[] {
+  return [...capabilities.values()]
+    .filter((c) => c.status === "acquired" && !!c.imageDataUrl)
+    .sort((a, b) =>
+      a.createdAt === b.createdAt
+        ? a.id.localeCompare(b.id)
+        : a.createdAt.localeCompare(b.createdAt),
+    )
+    .map((c) => ({
+      id: c.id,
+      name: c.name,
+      url: c.imageDataUrl!,
+      tx: txRef(c.paymentTxId, transactions),
+    }));
+}
+
 /**
  * The full downloadable artifact: the report plus the cost & authority ledger,
  * with explorer links inline — what a judge keeps after the graph dissolves.
@@ -178,8 +234,30 @@ export function artifactMarkdown(
   const out: string[] = [];
   out.push(`# ${report.title}`, "", report.summary, "");
 
+  // Cover image: the first image cited anywhere, else any image the mission
+  // bought — so the artifact stays illustrated even if the brain didn't cite one.
+  const citedImages = report.sections.flatMap((s) =>
+    resolveImages(s.sourceCapabilityIds, capabilities, transactions),
+  );
+  const cover = citedImages[0] ?? missionImages(capabilities, transactions)[0] ?? null;
+  if (cover) {
+    out.push(`![${cover.name}](${cover.url})`, "");
+    if (cover.tx?.explorerUrl && cover.tx.hash) {
+      out.push(`*${cover.name} — [settle tx](${cover.tx.explorerUrl})*`, "");
+    }
+  }
+
   for (const section of report.sections) {
     out.push(`## ${section.heading}`, "", section.body, "");
+    // Per-section visuals — cited images other than the one used as the cover.
+    for (const img of resolveImages(
+      section.sourceCapabilityIds,
+      capabilities,
+      transactions,
+    )) {
+      if (cover && img.id === cover.id) continue;
+      out.push(`![${img.name}](${img.url})`, "");
+    }
     const sources = resolveSources(
       section.sourceCapabilityIds,
       capabilities,

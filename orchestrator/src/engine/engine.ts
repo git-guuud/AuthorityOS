@@ -167,6 +167,28 @@ function reportSourceData(capability: Capability, raw: unknown): unknown {
 }
 
 /**
+ * Pull the renderable image out of a purchased payload, if it is a Venice image
+ * buy. The gateway envelope nests the data URL at `data.imageDataUrl` (the seller
+ * `VeniceResult` shape; the mock PaymentPort mirrors it); we also accept a
+ * top-level `imageDataUrl` defensively. Only a real `data:image/...` URL is
+ * surfaced — anything else (a web-search/reasoning payload, a resold work product
+ * whose image was already compacted away) yields `undefined`, so non-image
+ * capabilities never carry one. This is the ONLY slice of the (otherwise
+ * engine-internal) payload that rides in the snapshot, so the report can render
+ * an illustrated artifact whose visuals trace to the buy's on-chain settle.
+ */
+export function extractImageDataUrl(payload: unknown): string | undefined {
+  const candidate = (value: unknown): string | undefined => {
+    if (!value || typeof value !== "object") return undefined;
+    const url = (value as Record<string, unknown>).imageDataUrl;
+    return typeof url === "string" && url.startsWith("data:image") ? url : undefined;
+  };
+  if (!payload || typeof payload !== "object") return undefined;
+  const env = payload as Record<string, unknown>;
+  return candidate(env.data) ?? candidate(env);
+}
+
+/**
  * What a graph node produced once it finished running — threaded to its
  * downstream `dependsOn` nodes as context so the DAG is real (a node decides its
  * actions having seen its dependencies' work). Engine-internal.
@@ -1104,6 +1126,9 @@ export class OrchestrationEngine {
       price: receipt.price,
       status: "acquired",
       paymentTxId: tx.id,
+      // Surface a Venice image's data URL on the capability so the report can
+      // render it (the rest of the payload stays engine-internal, below).
+      imageDataUrl: extractImageDataUrl(receipt.data),
     };
     state.capabilities.set(cap.id, acquired);
     // Retain the purchased payload — it becomes a cited source when the Manager

@@ -273,6 +273,15 @@ export interface Capability {
   failure: CapabilityFailure | null;
   /** x402 payment tx, charged against the owner's delegated budget. */
   paymentTxId: string | null;
+  /**
+   * For an `image` capability bought from the Venice gateway: the generated
+   * image as a base64 `data:` URL, so the mission artifact renders as an
+   * *illustrated* dossier (the cover + per-section visuals trace to this
+   * purchase's settle tx). Omitted for non-image capabilities. The rest of the
+   * purchased payload stays engine-internal (`capabilityData`); only this
+   * renderable image rides in the snapshot/stream.
+   */
+  imageDataUrl?: string;
   createdAt: ISODateTime;
 }
 

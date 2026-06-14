@@ -11,7 +11,7 @@ import { Store } from "../store.js";
 import { EventBus } from "../eventBus.js";
 import { createMockPorts } from "../adapters/mock/index.js";
 import { mockTxReceipt } from "../adapters/mock/util.js";
-import { OrchestrationEngine } from "./engine.js";
+import { OrchestrationEngine, extractImageDataUrl } from "./engine.js";
 import type { Clock, IdGenerator } from "../ports/index.js";
 
 /** Deterministic infra for tests: frozen clock, no real sleeps, counting ids. */
@@ -1088,5 +1088,63 @@ describe("OrchestrationEngine — reasoned DAG execution", () => {
     // Crash insurance worked end-to-end: it delegated, produced a report, dissolved.
     expect(snap.report).not.toBeNull();
     expect(snap.delegations.every((d) => d.status === "revoked")).toBe(true);
+  });
+
+  it("surfaces a Venice image's data URL on the acquired capability (illustrated artifact)", async () => {
+    const { store, engine } = setup();
+    const mission = newMission();
+    store.create(mission);
+
+    await engine.runMission(mission);
+
+    const snap = store.snapshot(mission.id)!;
+    // The default mock graph has the Synthesis Writer buy a Venice image; that —
+    // and only that — capability should carry a renderable data URL in the
+    // snapshot (the rest of each payload stays engine-internal).
+    const withImage = snap.capabilities.filter((c) => c.imageDataUrl);
+    expect(withImage).toHaveLength(1);
+    expect(withImage[0]!.name).toMatch(/image/i);
+    expect(withImage[0]!.imageDataUrl!).toMatch(/^data:image\//);
+
+    // Non-image acquired capabilities (web-search, reasoning, work products)
+    // never carry one.
+    const nonImage = snap.capabilities.filter(
+      (c) => c.status === "acquired" && !/image/i.test(c.name),
+    );
+    expect(nonImage.length).toBeGreaterThan(0);
+    expect(nonImage.every((c) => c.imageDataUrl === undefined)).toBe(true);
+  });
+});
+
+describe("extractImageDataUrl", () => {
+  const IMG = "data:image/png;base64,iVBORw0KGgo=";
+
+  it("pulls the data URL from the Venice gateway envelope (nested under data)", () => {
+    expect(
+      extractImageDataUrl({
+        provider: "Venice",
+        kind: "image",
+        data: { imageDataUrl: IMG, format: "png" },
+      }),
+    ).toBe(IMG);
+  });
+
+  it("accepts a top-level imageDataUrl defensively", () => {
+    expect(extractImageDataUrl({ imageDataUrl: IMG })).toBe(IMG);
+  });
+
+  it("returns undefined for non-image payloads", () => {
+    expect(
+      extractImageDataUrl({ kind: "web-search", data: { answer: "hi", citations: [] } }),
+    ).toBeUndefined();
+    expect(extractImageDataUrl({ data: { answer: "no image here" } })).toBeUndefined();
+    expect(extractImageDataUrl("string payload")).toBeUndefined();
+    expect(extractImageDataUrl(null)).toBeUndefined();
+  });
+
+  it("rejects a non-image data: URL (only data:image is renderable)", () => {
+    expect(
+      extractImageDataUrl({ data: { imageDataUrl: "data:text/plain;base64,aGk=" } }),
+    ).toBeUndefined();
   });
 });

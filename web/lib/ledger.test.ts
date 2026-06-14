@@ -10,8 +10,12 @@ import {
   artifactMarkdown,
   buildLedger,
   ledgerTotalSpent,
+  missionImages,
+  resolveImages,
   resolveSources,
 } from "./ledger";
+
+const IMG = "data:image/png;base64,iVBORw0KGgo=";
 
 // ─── Fixtures ─────────────────────────────────────────────────────────────────
 
@@ -221,7 +225,104 @@ describe("resolveSources", () => {
   });
 });
 
+describe("resolveImages / missionImages", () => {
+  it("resolves only cited image capabilities (with a data URL) to renderable images", () => {
+    const { capabilities, transactions } = maps();
+    capabilities.set(
+      "cimg",
+      capability({
+        id: "cimg",
+        ownerAgentId: "a_res",
+        name: "Venice image — cover illustration",
+        imageDataUrl: IMG,
+        paymentTxId: "tx_c1",
+        createdAt: "2026-06-11T00:00:06.000Z",
+      }),
+    );
+    // c1 has no imageDataUrl → dropped; an unknown id → dropped.
+    const images = resolveImages(["c1", "cimg", "ghost"], capabilities, transactions);
+    expect(images).toHaveLength(1);
+    expect(images[0]).toMatchObject({ id: "cimg", url: IMG });
+    expect(images[0]!.tx?.explorerUrl).toContain("basescan");
+  });
+
+  it("missionImages returns every acquired image (oldest first) for a fallback cover", () => {
+    const { capabilities, transactions } = maps();
+    capabilities.set(
+      "cimg2",
+      capability({
+        id: "cimg2",
+        ownerAgentId: "a_res",
+        name: "Venice image — diagram",
+        imageDataUrl: IMG,
+        createdAt: "2026-06-11T00:00:07.000Z",
+      }),
+    );
+    capabilities.set(
+      "cimg1",
+      capability({
+        id: "cimg1",
+        ownerAgentId: "a_res",
+        name: "Venice image — cover",
+        imageDataUrl: IMG,
+        createdAt: "2026-06-11T00:00:06.000Z",
+      }),
+    );
+    // A failed image buy is excluded (nothing was generated/settled).
+    capabilities.set(
+      "cimgfail",
+      capability({
+        id: "cimgfail",
+        ownerAgentId: "a_res",
+        name: "Venice image — blocked",
+        imageDataUrl: IMG,
+        status: "failed",
+        createdAt: "2026-06-11T00:00:05.000Z",
+      }),
+    );
+    const images = missionImages(capabilities, transactions);
+    expect(images.map((i) => i.id)).toEqual(["cimg1", "cimg2"]); // oldest first
+  });
+});
+
 describe("artifactMarkdown", () => {
+  it("embeds a cover image (cited) once and per-section visuals, each traced to its settle", () => {
+    const { agents, delegations, capabilities, transactions } = maps();
+    capabilities.set(
+      "cover",
+      capability({
+        id: "cover",
+        ownerAgentId: "a_res",
+        name: "Venice image — cover illustration",
+        imageDataUrl: IMG,
+        paymentTxId: "tx_c1",
+        createdAt: "2026-06-11T00:00:06.000Z",
+      }),
+    );
+    const ledger = buildLedger(agents, delegations, capabilities, transactions);
+    const report: MissionReport = {
+      missionId: "m1",
+      authorAgentId: "a_mgr",
+      title: "Illustrated Brief",
+      summary: "With a cover.",
+      sections: [
+        { heading: "Cover Section", body: "B", sourceCapabilityIds: ["cover"] },
+      ],
+      createdAt: AT,
+    };
+
+    const md = artifactMarkdown(report, ledger, capabilities, agents, transactions);
+    // The image is embedded as a markdown image with its data URL…
+    expect(md).toContain(`![Venice image — cover illustration](${IMG})`);
+    // …and as a COVER (with its settle-tx caption), appearing exactly once
+    // (not duplicated inside its own section).
+    expect(md).toContain(
+      "*Venice image — cover illustration — [settle tx](https://sepolia.basescan.org/tx/0xabc)*",
+    );
+    expect(md.split(`![Venice image — cover illustration](${IMG})`)).toHaveLength(2);
+  });
+
+
   it("renders the report with source links and the full ledger", () => {
     const { agents, delegations, capabilities, transactions } = maps();
     const ledger = buildLedger(agents, delegations, capabilities, transactions);

@@ -13,9 +13,12 @@ import {
   artifactMarkdown,
   buildLedger,
   ledgerTotalSpent,
+  missionImages,
+  resolveImages,
   resolveSources,
   type LedgerLine,
   type LedgerTxRef,
+  type ReportImage,
 } from "@/lib/ledger";
 import { COLORS, FONT_MONO, PANEL_BG, PANEL_BORDER } from "@/lib/theme";
 import { useToast } from "@/lib/toast";
@@ -117,6 +120,72 @@ function SourceChips({
         </button>
       ))}
     </div>
+  );
+}
+
+/**
+ * A generated Venice image in the artifact (cover hero or a per-section visual).
+ * Clicking it opens the x402 settle that bought it — the illustration is itself a
+ * receipt. `objectFit: contain` shows the whole generated picture; a tiny mock
+ * (1×1) image just renders the framed slot over the dark backdrop.
+ */
+function ReportFigure({
+  image,
+  cover,
+  onClick,
+}: {
+  image: ReportImage;
+  cover?: boolean;
+  onClick: () => void;
+}) {
+  const linked = !!(image.tx?.explorerUrl && image.tx.hash);
+  return (
+    <figure style={{ margin: cover ? "20px 0 6px" : "14px 0 2px" }}>
+      <button
+        onClick={onClick}
+        title={linked ? "Venice image · x402 settle · view on BaseScan" : "Venice image"}
+        style={{
+          display: "block",
+          width: "100%",
+          padding: 0,
+          border: "1px solid rgba(52,210,232,.22)",
+          borderRadius: 12,
+          overflow: "hidden",
+          cursor: linked ? "pointer" : "default",
+          background:
+            "linear-gradient(180deg, rgba(52,210,232,.06), rgba(7,10,20,.55))",
+          lineHeight: 0,
+        }}
+      >
+        {/* eslint-disable-next-line @next/next/no-img-element */}
+        <img
+          src={image.url}
+          alt={image.name}
+          style={{
+            width: "100%",
+            height: cover ? 300 : 220,
+            objectFit: "contain",
+            display: "block",
+            background: "#070a14",
+          }}
+        />
+      </button>
+      <figcaption
+        style={{
+          marginTop: 7,
+          display: "flex",
+          alignItems: "center",
+          gap: 7,
+          fontSize: 11,
+          color: COLORS.faint,
+          fontFamily: FONT_MONO,
+        }}
+      >
+        <span aria-hidden>🖼</span>
+        <span>{image.name}</span>
+        {linked && <span style={{ opacity: 0.7 }}>· x402 settle ↗</span>}
+      </figcaption>
+    </figure>
   );
 }
 
@@ -375,6 +444,16 @@ export function ReportPanel({
         : null,
     [report, ledger, capabilities, agents, transactions],
   );
+  // Illustrated artifact: a cover hero (first image cited anywhere, else any
+  // image the mission bought) + each section's cited visuals. Computed once so
+  // the cover isn't also rendered inside its own section.
+  const coverImage = useMemo<ReportImage | null>(() => {
+    if (!report) return null;
+    const cited = report.sections.flatMap((s) =>
+      resolveImages(s.sourceCapabilityIds, capabilities, transactions),
+    );
+    return cited[0] ?? missionImages(capabilities, transactions)[0] ?? null;
+  }, [report, capabilities, transactions]);
 
   const isActive = mission != null;
   const showReport = report != null;
@@ -728,6 +807,14 @@ export function ReportPanel({
               {report.summary}
             </p>
 
+            {coverImage && (
+              <ReportFigure
+                image={coverImage}
+                cover
+                onClick={onTx(coverImage.tx)}
+              />
+            )}
+
             <div
               style={{
                 height: 1,
@@ -737,41 +824,55 @@ export function ReportPanel({
               }}
             />
 
-            {report.sections.map((section, i) => (
-              <section key={i} style={{ marginBottom: 24 }}>
-                <h2
-                  style={{
-                    margin: "0 0 9px",
-                    fontSize: 16.5,
-                    fontWeight: 600,
-                    color: COLORS.txt,
-                    letterSpacing: "-.2px",
-                  }}
-                >
-                  {section.heading}
-                </h2>
-                {section.body.split(/\n{2,}/).map((para, j) => (
-                  <p
-                    key={j}
+            {report.sections.map((section, i) => {
+              const sectionImages = resolveImages(
+                section.sourceCapabilityIds,
+                capabilities,
+                transactions,
+              ).filter((img) => img.id !== coverImage?.id);
+              return (
+                <section key={i} style={{ marginBottom: 24 }}>
+                  <h2
                     style={{
-                      margin: j === 0 ? 0 : "8px 0 0",
-                      fontSize: 13.5,
-                      lineHeight: 1.68,
-                      color: "#aeb6ca",
-                      maxWidth: "64ch",
+                      margin: "0 0 9px",
+                      fontSize: 16.5,
+                      fontWeight: 600,
+                      color: COLORS.txt,
+                      letterSpacing: "-.2px",
                     }}
                   >
-                    {para}
-                  </p>
-                ))}
-                <SourceChips
-                  capabilityIds={section.sourceCapabilityIds}
-                  capabilities={capabilities}
-                  agents={agents}
-                  transactions={transactions}
-                />
-              </section>
-            ))}
+                    {section.heading}
+                  </h2>
+                  {section.body.split(/\n{2,}/).map((para, j) => (
+                    <p
+                      key={j}
+                      style={{
+                        margin: j === 0 ? 0 : "8px 0 0",
+                        fontSize: 13.5,
+                        lineHeight: 1.68,
+                        color: "#aeb6ca",
+                        maxWidth: "64ch",
+                      }}
+                    >
+                      {para}
+                    </p>
+                  ))}
+                  {sectionImages.map((img) => (
+                    <ReportFigure
+                      key={img.id}
+                      image={img}
+                      onClick={onTx(img.tx)}
+                    />
+                  ))}
+                  <SourceChips
+                    capabilityIds={section.sourceCapabilityIds}
+                    capabilities={capabilities}
+                    agents={agents}
+                    transactions={transactions}
+                  />
+                </section>
+              );
+            })}
           </article>
         )}
 
