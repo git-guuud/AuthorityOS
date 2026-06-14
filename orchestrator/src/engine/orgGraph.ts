@@ -242,8 +242,8 @@ export function fallbackOrgGraph(managerBudget: TokenAmount): OrgGraph {
 
 /**
  * How many items a `spawnOnDiscovery` node "discovered" in what it bought — the
- * length of the largest array anywhere in its purchased payload (a CoinGecko
- * markets list, a search-result set, …). Returns 0 when the payload carries no
+ * length of the largest array anywhere in its purchased payload (a Venice
+ * web-search citation set, a result list, …). Returns 0 when the payload carries no
  * array, in which case the engine falls back to the node's `maxChildren`. Pure +
  * depth-bounded so a pathological payload can't blow the stack.
  */

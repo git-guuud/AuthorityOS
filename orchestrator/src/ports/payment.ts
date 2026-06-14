@@ -14,7 +14,7 @@ export interface PurchaseParams {
   missionId: string;
   /** On-chain identity of the buying agent (spend drawn from its budget). */
   buyerAddress: Address;
-  /** Display name of the capability, e.g. "CoinGecko market data". */
+  /** Display name of the capability, e.g. "Venice web search — market landscape". */
   name: string;
   /** The x402-paywalled endpoint. */
   endpoint: string;

@@ -130,11 +130,12 @@ describe("OrchestrationEngine (mock ports)", () => {
       snap.capabilities.some((c) => c.ownerAgentId === risk.id && c.status === "failed"),
     ).toBe(true);
 
-    // 1 external buy (Lead) + 4 inter-agent work products (Lead, 2 Segments,
-    // Writer — the fired Risk Analyst is skipped) = 5 acquired; 1 failed.
+    // 2 external buys (Lead web-search + Writer image) + 4 inter-agent work
+    // products (Lead, 2 Segments, Writer — the fired Risk Analyst is skipped) = 6
+    // acquired; 1 failed.
     const acquired = snap.capabilities.filter((c) => c.status === "acquired");
     const failed = snap.capabilities.filter((c) => c.status === "failed");
-    expect(acquired).toHaveLength(5);
+    expect(acquired).toHaveLength(6);
     expect(failed).toHaveLength(1);
     expect(snap.capabilities.filter((c) => c.sellerAgentId !== null)).toHaveLength(4);
   });
@@ -431,7 +432,8 @@ describe("OrchestrationEngine (mock ports)", () => {
     expect(input.sources[0]!.capabilityId).toBe(acquired[0]!.id);
     expect(input.sources[0]!.name).toBe(acquired[0]!.name);
     expect(input.sources[0]!.buyerRole).toBe("Lead Analyst");
-    expect(input.sources[0]!.data).toMatchObject({ capability: acquired[0]!.name });
+    // The mock payload mirrors the real Venice gateway envelope (web-search here).
+    expect(input.sources[0]!.data).toMatchObject({ provider: "Venice", kind: "web-search" });
   });
 
   it("survives a synthesis failure: report.failed, mission still completes", async () => {
@@ -645,7 +647,7 @@ describe("OrchestrationEngine (mock ports)", () => {
     // Analyst's own direct-purchase source (where the data, and its citation, live).
     const rawSource = seen!.sources.find((s) => s.capabilityId === lead.capabilityIds[0])!;
     expect(rawSource.buyerRole).toBe("Lead Analyst");
-    expect(rawSource.data).toMatchObject({ capability: "CoinGecko — top gaming tokens" });
+    expect(rawSource.data).toMatchObject({ provider: "Venice", kind: "web-search" });
   });
 
   it("trade phase: a specialist fired mid-mission is skipped — no pay for revoked authority", async () => {
@@ -711,7 +713,7 @@ describe("OrchestrationEngine (mock ports)", () => {
     store.create(mission);
 
     await engine.runMission(mission, {
-      rogueBeat: { endpoint: "http://localhost:4402/coingecko/coins/markets" },
+      rogueBeat: { endpoint: "http://localhost:4402/venice/reasoning?prompt=probe" },
     });
 
     const snap = store.snapshot(mission.id)!;
@@ -779,7 +781,7 @@ describe("OrchestrationEngine (mock ports)", () => {
     });
 
     await engine.runMission(mission, {
-      rogueBeat: { endpoint: "http://localhost:4402/coingecko/coins/markets" },
+      rogueBeat: { endpoint: "http://localhost:4402/venice/reasoning?prompt=probe" },
     });
 
     expect(fired).toBeDefined();
@@ -855,8 +857,8 @@ describe("OrchestrationEngine (mock ports)", () => {
     await engine.runMission(mission, {
       managerIdentity: { address: PRE_MINTED },
       singleHopProof: {
-        name: "CoinGecko market data",
-        endpoint: "http://localhost:4402/coingecko/coins/markets",
+        name: "Venice reasoning",
+        endpoint: "http://localhost:4402/venice/reasoning?prompt=probe",
         price: "500000",
       },
     });
@@ -882,7 +884,7 @@ describe("OrchestrationEngine (mock ports)", () => {
     expect(snap.capabilities).toHaveLength(1);
     expect(snap.capabilities[0]!.status).toBe("acquired");
     expect(snap.capabilities[0]!.ownerAgentId).toBe(manager.id);
-    expect(snap.capabilities[0]!.name).toBe("CoinGecko market data");
+    expect(snap.capabilities[0]!.name).toBe("Venice reasoning");
     expect(snap.agents.find((a) => a.id === manager.id)!.budget.spent).toBe("500000");
 
     // The reasoning brain is bypassed — no plan was requested for the proof,

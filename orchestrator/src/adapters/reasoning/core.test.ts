@@ -114,11 +114,16 @@ describe("mapAgentActions", () => {
   const agentBudget = budget("20000000"); // 20 USDC
   const SELLER = "http://seller.test"; // injected so endpoints are deterministic
 
-  it("prices a buy at the seller's flat fee and a sub-budget from shares; endpoint hits the real proxy", () => {
+  it("resolves a buy to the Venice gateway URL + the per-capability price; sub-budget from shares", () => {
     const actions = mapAgentActions(
       {
         actions: [
-          { type: "buy-capability", name: "Top markets", dataset: "coins-markets" },
+          {
+            type: "buy-capability",
+            name: "Web search",
+            capability: "web-search",
+            prompt: "Map the privacy-wallet market",
+          },
           {
             type: "spawn-subagent",
             role: "Trend Specialist",
@@ -129,18 +134,17 @@ describe("mapAgentActions", () => {
         ],
       },
       agentBudget,
-      SELLER,
+      { capabilitiesBaseUrl: SELLER },
     );
 
     expect(actions).toEqual([
       {
         type: "buy-capability",
-        name: "Top markets",
-        // A real, allowlisted proxy route — what the x402 buyer will GET.
-        endpoint:
-          "http://seller.test/coingecko/coins/markets?vs_currency=usd&order=market_cap_desc&per_page=10&page=1&price_change_percentage=24h,7d",
-        // The seller's flat metered fee ($0.05 USDC = 50000 base units), not a share.
-        price: "50000",
+        name: "Web search",
+        // A real gateway route — what the x402 buyer will GET; prompt URL-encoded.
+        endpoint: "http://seller.test/venice/web-search?prompt=Map%20the%20privacy-wallet%20market",
+        // The gateway's flat per-call fee for web-search ($0.08 USDC = 80000), not a share.
+        price: "80000",
       },
       {
         type: "spawn-subagent",
@@ -152,162 +156,99 @@ describe("mapAgentActions", () => {
     ]);
   });
 
-  it("composes the dataset + query the model chose (the buyer picks the data)", () => {
+  it("prices each capability at the gateway's posted fee", () => {
+    const price = (capability: string) =>
+      (
+        mapAgentActions(
+          { actions: [{ type: "buy-capability", name: "X", capability, prompt: "p" }] },
+          agentBudget,
+          { capabilitiesBaseUrl: SELLER },
+        )[0] as { price: string }
+      ).price;
+    expect(price("reasoning")).toBe("50000");
+    expect(price("web-search")).toBe("80000");
+    expect(price("image")).toBe("100000");
+  });
+
+  it("constrains the chosen capability to the node's allowed set (remaps a disallowed kind)", () => {
     const actions = mapAgentActions(
-      {
-        actions: [
-          {
-            type: "buy-capability",
-            name: "Prices",
-            dataset: "simple-price",
-            query: { coinIds: "Bitcoin, Ethereum!" }, // sanitized to a safe id list
-            priceShare: 0.1,
-          },
-        ],
-      },
+      // The model asked for image, but this node may only web-search / reason.
+      { actions: [{ type: "buy-capability", name: "X", capability: "image", prompt: "p" }] },
       agentBudget,
-      SELLER,
+      { capabilitiesBaseUrl: SELLER, allowedCapabilities: ["web-search", "reasoning"] },
     );
     expect(actions[0]).toMatchObject({
       type: "buy-capability",
-      endpoint:
-        "http://seller.test/coingecko/simple/price?ids=bitcoin,ethereum&vs_currencies=usd&include_24hr_change=true&include_market_cap=true",
+      endpoint: "http://seller.test/venice/web-search?prompt=p", // remapped to the first allowed
+      price: "80000",
     });
   });
 
-  it("falls back to top markets when a dataset is missing its required param", () => {
+  it("keeps an allowed capability as the buyer chose it", () => {
     const actions = mapAgentActions(
-      // coin-detail needs a coinId; without one the buyer still lands on a real route.
-      { actions: [{ type: "buy-capability", name: "X", dataset: "coin-detail", priceShare: 0.1 }] },
+      { actions: [{ type: "buy-capability", name: "X", capability: "reasoning", prompt: "p" }] },
       agentBudget,
-      SELLER,
+      { capabilitiesBaseUrl: SELLER, allowedCapabilities: ["web-search", "reasoning"] },
     );
     expect(actions[0]).toMatchObject({
-      type: "buy-capability",
-      endpoint:
-        "http://seller.test/coingecko/coins/markets?vs_currency=usd&order=market_cap_desc&per_page=10&page=1&price_change_percentage=24h,7d",
+      endpoint: "http://seller.test/venice/reasoning?prompt=p",
+      price: "50000",
     });
   });
 
-  it("drops a hallucinated coin id and falls back to top markets (no post-payment 404)", () => {
+  it("drops a buy when the node may buy no capability (empty allowed set)", () => {
     const actions = mapAgentActions(
       {
         actions: [
-          // The model invented a slug that doesn't exist on CoinGecko.
-          {
-            type: "buy-capability",
-            name: "AI coin detail",
-            dataset: "coin-detail",
-            query: { coinId: "ai-crypto-2026" },
-            priceShare: 0.1,
-          },
+          { type: "buy-capability", name: "X", capability: "reasoning", prompt: "p" },
+          { type: "report-done", summary: "done" },
         ],
       },
       agentBudget,
-      SELLER,
+      { capabilitiesBaseUrl: SELLER, allowedCapabilities: [] },
+    );
+    expect(actions).toEqual([{ type: "report-done", summary: "done" }]);
+  });
+
+  it("defaults an unknown/missing capability to reasoning", () => {
+    const actions = mapAgentActions(
+      { actions: [{ type: "buy-capability", name: "X", capability: "totally-bogus", prompt: "p" }] },
+      agentBudget,
+      { capabilitiesBaseUrl: SELLER },
     );
     expect(actions[0]).toMatchObject({
-      type: "buy-capability",
-      endpoint:
-        "http://seller.test/coingecko/coins/markets?vs_currency=usd&order=market_cap_desc&per_page=10&page=1&price_change_percentage=24h,7d",
+      endpoint: "http://seller.test/venice/reasoning?prompt=p",
+      price: "50000",
     });
   });
 
-  it("keeps only known coin ids for simple-price, dropping invented ones", () => {
+  it("falls back to the provided prompt when the model omits one (the gateway 400s on empty)", () => {
     const actions = mapAgentActions(
-      {
-        actions: [
-          {
-            type: "buy-capability",
-            name: "Prices",
-            dataset: "simple-price",
-            query: { coinIds: "bitcoin, made-up-coin, litecoin" },
-            priceShare: 0.1,
-          },
-        ],
-      },
+      { actions: [{ type: "buy-capability", name: "X", capability: "reasoning" }] },
       agentBudget,
-      SELLER,
+      { capabilitiesBaseUrl: SELLER, fallbackPrompt: "the objective" },
     );
     expect(actions[0]).toMatchObject({
-      type: "buy-capability",
-      endpoint:
-        "http://seller.test/coingecko/simple/price?ids=bitcoin,litecoin&vs_currencies=usd&include_24hr_change=true&include_market_cap=true",
+      endpoint: "http://seller.test/venice/reasoning?prompt=the%20objective",
     });
   });
 
-  it("falls back to top markets when every simple-price id is invented", () => {
+  it("falls back to the action name when there is neither a prompt nor a fallback", () => {
     const actions = mapAgentActions(
-      {
-        actions: [
-          {
-            type: "buy-capability",
-            name: "Prices",
-            dataset: "simple-price",
-            query: { coinIds: "ai-crypto-2026, foo-bar-token" },
-            priceShare: 0.1,
-          },
-        ],
-      },
+      { actions: [{ type: "buy-capability", name: "My label", capability: "reasoning" }] },
       agentBudget,
-      SELLER,
+      { capabilitiesBaseUrl: SELLER },
     );
     expect(actions[0]).toMatchObject({
-      type: "buy-capability",
-      endpoint:
-        "http://seller.test/coingecko/coins/markets?vs_currency=usd&order=market_cap_desc&per_page=10&page=1&price_change_percentage=24h,7d",
-    });
-  });
-
-  it("maps a short category term to the real CoinGecko category id", () => {
-    const actions = mapAgentActions(
-      {
-        actions: [
-          {
-            type: "buy-capability",
-            name: "AI tokens",
-            dataset: "coins-markets",
-            query: { category: "ai" },
-          },
-        ],
-      },
-      agentBudget,
-      SELLER,
-    );
-    expect(actions[0]).toMatchObject({
-      type: "buy-capability",
-      endpoint:
-        "http://seller.test/coingecko/coins/markets?vs_currency=usd&order=market_cap_desc&per_page=10&page=1&price_change_percentage=24h,7d&category=artificial-intelligence",
-    });
-  });
-
-  it("drops an unknown category so the buyer lands on valid top markets (no 404)", () => {
-    const actions = mapAgentActions(
-      {
-        actions: [
-          {
-            type: "buy-capability",
-            name: "Mystery sector",
-            dataset: "coins-markets",
-            query: { category: "totally-made-up-sector" },
-          },
-        ],
-      },
-      agentBudget,
-      SELLER,
-    );
-    expect(actions[0]).toMatchObject({
-      type: "buy-capability",
-      endpoint:
-        "http://seller.test/coingecko/coins/markets?vs_currency=usd&order=market_cap_desc&per_page=10&page=1&price_change_percentage=24h,7d",
+      endpoint: "http://seller.test/venice/reasoning?prompt=My%20label",
     });
   });
 
   it("appends a report-done when the model omits one", () => {
     const actions = mapAgentActions(
-      { actions: [{ type: "buy-capability", name: "X", dataset: "global", priceShare: 0.1 }] },
+      { actions: [{ type: "buy-capability", name: "X", capability: "reasoning", prompt: "p" }] },
       agentBudget,
-      SELLER,
+      { capabilitiesBaseUrl: SELLER },
     );
     expect(actions.at(-1)).toEqual({ type: "report-done", summary: "Done." });
   });
@@ -328,7 +269,10 @@ describe("mapAgentActions", () => {
   it("rejects malformed action payloads", () => {
     expect(() => mapAgentActions({}, agentBudget)).toThrow(/actions/);
     expect(() =>
-      mapAgentActions({ actions: [{ type: "buy-capability", priceShare: 0.1 }] }, agentBudget),
+      mapAgentActions(
+        { actions: [{ type: "buy-capability", capability: "reasoning" }] },
+        agentBudget,
+      ),
     ).toThrow(/name/);
     expect(() =>
       mapAgentActions(
@@ -382,7 +326,19 @@ describe("mapReport", () => {
   });
 });
 
-describe("compactSourceData (fit CoinGecko payloads into the model's context)", () => {
+describe("compactSourceData (fit purchased payloads into the model's context)", () => {
+  it("drops a Venice image's base64 data URL (no text-report source, and huge)", () => {
+    const out = compactSourceData({
+      provider: "Venice",
+      kind: "image",
+      prompt: "a cover illustration",
+      data: { imageDataUrl: "data:image/png;base64,".concat("A".repeat(50_000)), format: "png" },
+    }) as { data: Record<string, unknown> };
+    expect(out.data).not.toHaveProperty("imageDataUrl");
+    expect(out.data).toHaveProperty("format", "png");
+    expect(JSON.stringify(out).length).toBeLessThan(1_000);
+  });
+
   it("drops bulky non-numeric fields a market report never cites", () => {
     const out = compactSourceData({
       id: "bitcoin",
@@ -505,7 +461,12 @@ describe("StructuredReasoningAdapter (fake LLM — no network)", () => {
     const { llm } = fakeLLM({
       agent_actions: {
         actions: [
-          { type: "buy-capability", name: "Trending", dataset: "trending", priceShare: 0.25 },
+          {
+            type: "buy-capability",
+            name: "Trend search",
+            capability: "web-search",
+            prompt: "What crypto sectors are trending in 2026?",
+          },
           { type: "report-done", summary: "ok" },
         ],
       },
@@ -518,15 +479,17 @@ describe("StructuredReasoningAdapter (fake LLM — no network)", () => {
       agentRole: "Research Agent",
       objective: "find trends",
       budget: budget("20000000"),
+      capabilities: ["web-search", "reasoning"],
     });
 
     expect(actions).toEqual([
       {
         type: "buy-capability",
-        name: "Trending",
-        // Resolved to the chosen dataset's real, allowlisted proxy route.
-        endpoint: "http://seller.test/coingecko/search/trending",
-        price: "50000", // the seller's flat metered fee
+        name: "Trend search",
+        // Resolved to the chosen capability's real x402 gateway route (prompt encoded).
+        endpoint:
+          "http://seller.test/venice/web-search?prompt=What%20crypto%20sectors%20are%20trending%20in%202026%3F",
+        price: "80000", // the gateway's flat web-search fee
       },
       { type: "report-done", summary: "ok" },
     ]);
@@ -548,8 +511,8 @@ describe("StructuredReasoningAdapter (fake LLM — no network)", () => {
     const prompt = calls[0]!.user;
     expect(prompt).toContain("Research the 2026 AI x crypto market");
     expect(prompt).toContain("AI Crypto Market Analyst");
-    // It is steered away from generic top markets.
-    expect(prompt).toMatch(/not generic top markets/i);
+    // It lists the Venice capabilities the agent may buy.
+    expect(prompt).toMatch(/Venice capabilities you may buy/i);
   });
 
   it("propagates a ReasoningError when the model output is malformed", async () => {
@@ -581,7 +544,7 @@ describe("StructuredReasoningAdapter (fake LLM — no network)", () => {
       sources: [
         {
           capabilityId: "cap_7",
-          name: "CoinGecko market data",
+          name: "Venice web search — market data",
           buyerRole: "Research Agent",
           data: { assets: [{ symbol: "BTC", priceUsd: 62572 }] },
         },
@@ -642,8 +605,8 @@ describe("StructuredReasoningAdapter (fake LLM — no network)", () => {
     });
     const adapter = new StructuredReasoningAdapter(llm);
 
-    // A realistically huge CoinGecko detail payload: long description + a big
-    // chart series. Verbatim this would be hundreds of KB.
+    // A realistically huge purchased payload: long description + a big chart
+    // series. Verbatim this would be hundreds of KB.
     await adapter.synthesizeReport({
       goal: "Assess BTC",
       sources: [

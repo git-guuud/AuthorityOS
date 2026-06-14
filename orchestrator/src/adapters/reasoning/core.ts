@@ -21,7 +21,7 @@
  * it's handed and expects a 402 challenge. See {@link capabilityEndpoint}.
  */
 
-import type { OrgGraph, OrgNode, TokenAmount } from "@authorityos/shared";
+import type { OrgCapability, OrgGraph, OrgNode, TokenAmount } from "@authorityos/shared";
 import type {
   AgentAction,
   PlanAgentActionsInput,
@@ -53,7 +53,7 @@ function applyShare(amount: TokenAmount, share: number): TokenAmount {
   return ((BigInt(amount) * bps) / 10_000n).toString();
 }
 
-// ─── Real seller endpoint resolution (CoinGecko x402 proxy) ───────────────────
+// ─── Real seller endpoint resolution (x402 Venice gateway) ──────────────────
 
 /**
  * The running x402 seller's base URL. The capability `endpoint` we emit must be a
@@ -69,320 +69,74 @@ export function defaultCapabilitiesBaseUrl(): string {
   return `http://localhost:${port}`;
 }
 
-/** Public base path of the seller's CoinGecko proxy (mirrors services/capabilities `PROXY_BASE`). */
-const COINGECKO_PROXY_BASE = "/coingecko";
+/** Public base path of the seller's Venice gateway (mirrors services/capabilities `GATEWAY_BASE`). */
+const VENICE_GATEWAY_BASE = "/venice";
+
+/** The Venice capabilities the brain may buy — the seller's three gateway routes. */
+export const VENICE_CAPABILITY_KINDS: readonly OrgCapability[] = [
+  "reasoning",
+  "web-search",
+  "image",
+];
 
 /**
- * The seller's flat per-call price for the CoinGecko proxy, in token base units.
- * Mirrors services/capabilities `PROXY_PRICE_USD` ($0.05), settled in USDC (6dp)
- * → 50000.
+ * Per-capability x402 price (token base units) for one Venice gateway call,
+ * mirroring the seller's posted prices (services/capabilities `VENICE_CAPABILITIES`):
+ * reasoning $0.05, web-search $0.08, image $0.10 — USDC (6dp) → 50000/80000/100000.
  *
- * The proxy is a METERED service: every allowlisted call costs the same posted
- * fee regardless of dataset, so the brain neither negotiates nor guesses a price
- * — the agent simply pays the fee, bounded on-chain by its delegated budget cap.
- * We carry this KNOWN fee on each buy action so the buyer's price ceiling equals
- * the real charge (never below it — a model-guessed fraction could fall under the
- * flat fee and wrongly reject a payable call) and the engine accounts it exactly.
- * Override with `CAPABILITIES_CALL_PRICE` (base units) if the seller's price or
- * asset decimals change.
+ * The gateway is a METERED service: every call of a given kind costs the same
+ * posted fee, so the brain neither negotiates nor guesses a price — it pays the
+ * fee, bounded on-chain by its delegated budget cap. We carry this KNOWN fee on
+ * each buy action so the buyer's price ceiling equals the real charge (a
+ * model-guessed fraction could fall below it and wrongly reject a payable call)
+ * and the engine accounts it exactly. Override per kind via
+ * `VENICE_{REASONING,WEB_SEARCH,IMAGE}_PRICE` (base units) if the seller's prices
+ * or the asset's decimals change.
  */
-export function coingeckoCallPrice(): TokenAmount {
-  const override = process.env.CAPABILITIES_CALL_PRICE?.trim();
-  return override && /^\d+$/.test(override) ? override : "50000";
-}
-
-/**
- * The CoinGecko datasets the brain may buy through the seller's proxy. The seller
- * is a metered x402 proxy in front of CoinGecko's API (services/capabilities), so
- * the buyer doesn't pick from a fixed menu of reports — it picks the dataset that
- * closes its gap, and we compose the real, allowlisted proxy path. These ids are
- * the enum the model chooses from; {@link buildCoingeckoPath} resolves each onto a
- * path the seller forwards. This is the brain's view of the proxy — the only
- * seller coupling, kept deliberately tiny.
- */
-export const COINGECKO_DATASETS = [
-  "coins-markets",
-  "simple-price",
-  "coin-detail",
-  "market-chart",
-  "trending",
-  "categories",
-  "global",
-] as const;
-export type CoinGeckoDatasetId = (typeof COINGECKO_DATASETS)[number];
-
-/**
- * The CoinGecko coin-id slugs the brain is allowed to ask for by name. These are
- * stable, well-known CoinGecko ids (top assets by market cap) — NOT free text.
- *
- * Why a fixed set: the coin-id datasets (`coin-detail`, `market-chart`,
- * `simple-price`) embed the id directly in the upstream path (`coins/<id>`). A
- * made-up slug like `ai-crypto-2026` is allowlisted by *shape* yet 404s at
- * CoinGecko — and because the x402 settle already happened, that 404 lands on a
- * PAID request. Constraining the model to real ids (schema enum) and re-checking
- * here (defense in depth) keeps the invariant that a paid call never 404s:
- * {@link buildCoingeckoPath} drops any unknown id and falls back to `coins/markets`,
- * which is always valid. Coins outside this set are still reachable indirectly via
- * the no-id datasets (coins-markets/categories/trending/global).
- */
-export const KNOWN_COIN_IDS = [
-  "bitcoin",
-  "ethereum",
-  "tether",
-  "binancecoin",
-  "solana",
-  "usd-coin",
-  "ripple",
-  "cardano",
-  "avalanche-2",
-  "dogecoin",
-  "tron",
-  "chainlink",
-  "polkadot",
-  "matic-network",
-  "wrapped-bitcoin",
-  "shiba-inu",
-  "litecoin",
-  "dai",
-  "bitcoin-cash",
-  "uniswap",
-  "stellar",
-  "monero",
-  "ethereum-classic",
-  "cosmos",
-  "hedera-hashgraph",
-  "filecoin",
-  "internet-computer",
-  "aptos",
-  "near",
-  "arbitrum",
-  "optimism",
-  "vechain",
-  "maker",
-  "the-graph",
-  "aave",
-  "injective-protocol",
-  "render-token",
-  "sui",
-  "pepe",
-  "tezos",
-  "algorand",
-  "sei-network",
-  "immutable-x",
-  "lido-dao",
-  "crypto-com-chain",
-  "leo-token",
-  "fantom",
-  "kaspa",
-  "mantle",
-  "blockstack",
-  "bittensor",
-  "worldcoin-wld",
-  "fetch-ai",
-  "akash-network",
-] as const;
-const KNOWN_COIN_ID_SET: ReadonlySet<string> = new Set(KNOWN_COIN_IDS);
-
-/**
- * Real CoinGecko *category ids* the `coins-markets` filter accepts. Like coin ids,
- * the category id is embedded in the upstream request (`&category=<id>`), and an
- * unrecognized one 404s — e.g. `category=ai` (CoinGecko's id is
- * `artificial-intelligence`). The brain tends to emit the short, human term, so we
- * resolve through {@link CATEGORY_ALIASES} and require the result to be in this
- * set; anything we can't resolve is dropped (plain top markets, never a 404).
- */
-const KNOWN_CATEGORY_IDS = [
-  "artificial-intelligence",
-  "ai-agents",
-  "gaming",
-  "meme-token",
-  "real-world-assets-rwa",
-  "decentralized-finance-defi",
-  "layer-1",
-  "layer-2",
-  "non-fungible-tokens-nft",
-  "stablecoins",
-  "smart-contract-platform",
-  "decentralized-exchange",
-  "privacy-coins",
-  "oracle",
-  "metaverse",
-  "liquid-staking-tokens",
-] as const;
-const KNOWN_CATEGORY_SET: ReadonlySet<string> = new Set(KNOWN_CATEGORY_IDS);
-
-/** Common short terms the model uses → the real CoinGecko category id. */
-const CATEGORY_ALIASES: Readonly<Record<string, string>> = {
-  ai: "artificial-intelligence",
-  "ai-agent": "ai-agents",
-  agents: "ai-agents",
-  defi: "decentralized-finance-defi",
-  nft: "non-fungible-tokens-nft",
-  nfts: "non-fungible-tokens-nft",
-  rwa: "real-world-assets-rwa",
-  "real-world-assets": "real-world-assets-rwa",
-  meme: "meme-token",
-  memes: "meme-token",
-  memecoin: "meme-token",
-  memecoins: "meme-token",
-  "meme-coin": "meme-token",
-  "meme-coins": "meme-token",
-  "meme-tokens": "meme-token",
-  gamefi: "gaming",
-  "play-to-earn": "gaming",
-  p2e: "gaming",
-  dex: "decentralized-exchange",
-  l1: "layer-1",
-  layer1: "layer-1",
-  l2: "layer-2",
-  layer2: "layer-2",
-  stablecoin: "stablecoins",
-  privacy: "privacy-coins",
-  oracles: "oracle",
-  "liquid-staking": "liquid-staking-tokens",
+const VENICE_PRICE_DEFAULTS: Record<OrgCapability, TokenAmount> = {
+  reasoning: "50000",
+  "web-search": "80000",
+  image: "100000",
 };
-
-/** One line of guidance per dataset, surfaced to the model inside the action schema. */
-const DATASET_GUIDE: Record<CoinGeckoDatasetId, string> = {
-  "coins-markets":
-    "coins by market cap with price/volume/24h+7d change — set query.category to focus a SECTOR (e.g. artificial-intelligence, ai-agents, gaming, decentralized-finance-defi, real-world-assets-rwa, meme-token); also optional query.vsCurrency, query.perPage",
-  "simple-price":
-    "spot price + 24h change for specific coins — REQUIRES query.coinIds (comma-separated REAL slugs, e.g. 'bitcoin,ethereum')",
-  "coin-detail":
-    "full profile + market data for ONE coin — REQUIRES query.coinId, a real well-known slug (e.g. 'bitcoin'); for a coin you're unsure of, use coins-markets instead",
-  "market-chart":
-    "historical price/volume series for ONE coin — REQUIRES query.coinId (a real slug), optional query.days (1–365 or 'max')",
-  trending: "the coins trending on CoinGecko right now — no query",
-  categories: "market data grouped by category (gaming, AI, RWA, …) — no query",
-  global: "global crypto market: total market cap, volume, BTC dominance, DeFi share — no query",
+const VENICE_PRICE_ENV: Record<OrgCapability, string> = {
+  reasoning: "VENICE_REASONING_PRICE",
+  "web-search": "VENICE_WEB_SEARCH_PRICE",
+  image: "VENICE_IMAGE_PRICE",
 };
-
-/** Typed (optional) parameters the model may attach to a dataset buy. */
-export interface DatasetQuery {
-  coinId?: string;
-  coinIds?: string;
-  vsCurrency?: string;
-  perPage?: number;
-  days?: string | number;
-  category?: string;
-}
-
-const lower = (s: unknown): string => (typeof s === "string" ? s.toLowerCase().trim() : "");
-
-/**
- * Resolve one model-supplied coin id to a KNOWN, real CoinGecko slug, or
- * `undefined`. Charset-sanitizes first, then requires membership in
- * {@link KNOWN_COIN_ID_SET} — an invented slug (e.g. `ai-crypto-2026`) resolves
- * to `undefined` so the caller falls back to a route that can't 404.
- */
-function sanitizeId(s: unknown): string | undefined {
-  const v = lower(s).replace(/[^a-z0-9-]/g, "");
-  return v.length && KNOWN_COIN_ID_SET.has(v) ? v : undefined;
-}
-/** Comma-separated KNOWN coin ids (for simple-price); unknown ids are dropped. */
-function sanitizeIds(s: unknown): string | undefined {
-  const ids = lower(s)
-    .replace(/[^a-z0-9,-]/g, "")
-    .split(",")
-    .map((id) => id.trim())
-    .filter((id) => id.length > 0 && KNOWN_COIN_ID_SET.has(id));
-  return ids.length ? [...new Set(ids)].join(",") : undefined;
-}
-function sanitizeVs(s: unknown): string {
-  const v = lower(s).replace(/[^a-z]/g, "");
-  return v.length ? v.slice(0, 10) : "usd";
-}
-function sanitizePerPage(n: unknown): number {
-  const v = typeof n === "number" && Number.isFinite(n) ? Math.floor(n) : 10;
-  return Math.min(50, Math.max(1, v));
-}
-function sanitizeDays(s: unknown): string {
-  if (typeof s === "number" && Number.isFinite(s)) {
-    return String(Math.min(365, Math.max(1, Math.floor(s))));
-  }
-  const v = lower(s);
-  if (v === "max") return "max";
-  const n = Number.parseInt(v, 10);
-  return Number.isFinite(n) && n > 0 ? String(Math.min(365, n)) : "30";
-}
-/**
- * Resolve a model-supplied category term to a REAL CoinGecko category id, or
- * `undefined`. Normalizes to a slug, accepts it directly if it's already a known
- * id, otherwise maps common short terms via {@link CATEGORY_ALIASES}. An
- * unrecognized term yields `undefined` so the caller drops the filter (valid top
- * markets) rather than emitting a 404-bound `&category=<bogus>`.
- */
-function sanitizeCategory(s: unknown): string | undefined {
-  const v = lower(s)
-    .replace(/[^a-z0-9-]/g, "-")
-    .replace(/-+/g, "-")
-    .replace(/^-|-$/g, "");
-  if (!v.length) return undefined;
-  if (KNOWN_CATEGORY_SET.has(v)) return v;
-  return CATEGORY_ALIASES[v];
+export function venicePrice(kind: OrgCapability): TokenAmount {
+  const override = process.env[VENICE_PRICE_ENV[kind]]?.trim();
+  return override && /^\d+$/.test(override) ? override : VENICE_PRICE_DEFAULTS[kind];
 }
 
 /**
- * Resolve a (dataset, query) onto the relative CoinGecko path the seller's proxy
- * forwards. Every branch yields an allowlisted path; an unknown dataset or a
- * dataset missing its required param falls back to `coins/markets`, so the buyer
- * always lands on a real 402 and never a post-payment 404.
+ * Resolve a (capability kind, prompt) onto the real x402 seller URL the buyer
+ * will GET: `${baseUrl}/venice/<kind>?prompt=<encoded>`. The prompt rides in the
+ * query string (the gateway reads `?prompt=`), and the x402 buyer GETs the URL
+ * idempotently (once for the 402 challenge, once after the settle). The gateway
+ * 400s on an empty prompt, so callers always pass a non-empty one.
  */
-export function buildCoingeckoPath(dataset: string, query: DatasetQuery = {}): string {
-  const vs = sanitizeVs(query.vsCurrency);
-  switch (dataset) {
-    case "simple-price": {
-      const ids = sanitizeIds(query.coinIds ?? query.coinId);
-      if (ids) {
-        return `simple/price?ids=${ids}&vs_currencies=${vs}&include_24hr_change=true&include_market_cap=true`;
-      }
-      break; // missing ids → default markets below
-    }
-    case "coin-detail": {
-      const id = sanitizeId(query.coinId);
-      if (id) {
-        return `coins/${id}?localization=false&tickers=false&market_data=true&community_data=false&developer_data=false`;
-      }
-      break;
-    }
-    case "market-chart": {
-      const id = sanitizeId(query.coinId);
-      if (id) return `coins/${id}/market_chart?vs_currency=${vs}&days=${sanitizeDays(query.days)}`;
-      break;
-    }
-    case "trending":
-      return "search/trending";
-    case "categories":
-      return "coins/categories?order=market_cap_desc";
-    case "global":
-      return "global";
-    // "coins-markets" and any unknown id fall through to the default below.
-  }
-  const category = sanitizeCategory(query.category);
-  return (
-    `coins/markets?vs_currency=${vs}&order=market_cap_desc&per_page=${sanitizePerPage(query.perPage)}` +
-    `&page=1&price_change_percentage=24h,7d${category ? `&category=${category}` : ""}`
-  );
-}
-
-/** Real x402 seller endpoint for a CoinGecko dataset buy (what the buyer will GET). */
-export function coingeckoEndpoint(
+export function veniceEndpoint(
   baseUrl: string,
-  dataset: string,
-  query?: DatasetQuery,
+  kind: OrgCapability,
+  prompt: string,
 ): string {
-  return `${baseUrl.replace(/\/+$/, "")}${COINGECKO_PROXY_BASE}/${buildCoingeckoPath(dataset, query)}`;
+  const base = baseUrl.replace(/\/+$/, "");
+  return `${base}${VENICE_GATEWAY_BASE}/${kind}?prompt=${encodeURIComponent(prompt)}`;
 }
 
 /**
- * Back-compat helper for callers that only have a free-text capability name (the
- * single-hop proof / rogue beat in index.ts, which just need *a* real seller URL
- * to point at). The brain proper goes through {@link coingeckoEndpoint} with a
- * model-chosen dataset.
+ * Back-compat helper for callers that only need *a* real seller URL to point at
+ * (the single-hop proof / rogue beat in index.ts). Defaults to the cheapest
+ * gateway route (reasoning). The brain proper goes through {@link veniceEndpoint}
+ * with a model-chosen capability + prompt.
  */
-export function capabilityEndpoint(baseUrl: string, _name?: string): string {
-  return coingeckoEndpoint(baseUrl, "coins-markets");
+export function capabilityEndpoint(
+  baseUrl: string,
+  prompt = "Summarize the current state of autonomous AI agents in one paragraph.",
+): string {
+  return veniceEndpoint(baseUrl, "reasoning", prompt);
 }
+
 
 // ─── JSON schemas handed to the model (structured outputs) ────────────────────
 
@@ -438,46 +192,26 @@ export const AGENT_ACTIONS_SCHEMA = {
               name: {
                 type: "string",
                 description:
-                  'A short product name for this purchase, e.g. "CoinGecko — top gaming tokens". NOT the payment method; never "x402".',
+                  'A short product label for this purchase, e.g. "Venice web search — privacy-wallet rivals". NOT the payment method; never "x402".',
               },
-              dataset: {
+              capability: {
                 type: "string",
-                enum: [...COINGECKO_DATASETS],
+                enum: [...VENICE_CAPABILITY_KINDS],
                 description:
-                  "Which CoinGecko dataset to pull through the x402 proxy — pick the one that closes your gap: " +
-                  COINGECKO_DATASETS.map((d) => `${d} = ${DATASET_GUIDE[d]}`).join("; "),
+                  "Which Venice gateway capability to buy via x402 — pick the one that closes your gap: " +
+                  "reasoning = a strong open model reasons over your prompt and returns a written answer; " +
+                  "web-search = a current answer with cited web sources; " +
+                  "image = generate an illustration from your prompt. " +
+                  "Only choose a capability you are allowed (your instructions list them).",
               },
-              query: {
-                type: "object",
-                additionalProperties: false,
+              prompt: {
+                type: "string",
                 description:
-                  "Optional parameters for the dataset (see the dataset descriptions for which apply).",
-                properties: {
-                  coinId: {
-                    type: "string",
-                    enum: [...KNOWN_COIN_IDS],
-                    description:
-                      "A single CoinGecko coin id for coin-detail/market-chart — MUST be one of the listed ids (real CoinGecko slugs). For a coin not listed, use coins-markets/categories instead.",
-                  },
-                  coinIds: {
-                    type: "string",
-                    description:
-                      "Comma-separated CoinGecko coin ids for simple-price, e.g. 'bitcoin,ethereum'. Use only real, well-known slugs; unknown ids are ignored.",
-                  },
-                  vsCurrency: { type: "string", description: "Quote currency, default 'usd'." },
-                  perPage: { type: "number", description: "How many coins for coins-markets (1–50)." },
-                  days: { type: "string", description: "Look-back window for market-chart (1–365 or 'max')." },
-                  category: {
-                    type: "string",
-                    description:
-                      "Category filter for coins-markets. Use a known CoinGecko theme: " +
-                      KNOWN_CATEGORY_IDS.join(", ") +
-                      " (short terms like 'ai', 'defi', 'nft', 'rwa', 'meme' are mapped). An unknown category is ignored.",
-                  },
-                },
+                  "Exactly what to send Venice: the question to reason over / web-search, or the scene to illustrate. " +
+                  "Make it specific to your objective and the mission — it becomes a cited source (or a rendered image) in the final artifact.",
               },
             },
-            required: ["type", "name", "dataset"],
+            required: ["type", "name", "capability", "prompt"],
           },
           {
             type: "object",
@@ -629,16 +363,42 @@ interface RawAgentBudget {
   allocated: TokenAmount;
 }
 
+/** Options for {@link mapAgentActions}: seller URL, the node's allowed
+ * capabilities, and a fallback prompt for when the model omits one. */
+export interface MapAgentActionsOptions {
+  capabilitiesBaseUrl?: string;
+  /**
+   * The capabilities this node's OrgNode declared it may buy. A buy of a kind
+   * outside this set is remapped to the first allowed kind; an empty set drops the
+   * buy entirely. `undefined` (no set stated) allows any of the three.
+   */
+  allowedCapabilities?: OrgCapability[];
+  /** Used when the model omits a prompt — the gateway 400s on an empty one. */
+  fallbackPrompt?: string;
+}
+
+/** Pick a buyable capability kind, constrained to the node's allowed set. */
+function resolveCapabilityKind(
+  requested: OrgCapability,
+  allowed: OrgCapability[] | undefined,
+): OrgCapability | null {
+  if (!allowed) return requested; // no restriction stated
+  if (allowed.length === 0) return null; // node may buy nothing
+  return allowed.includes(requested) ? requested : allowed[0]!;
+}
+
 /**
- * Map an LLM's action list onto {@link AgentAction}[]. Prices/sub-budgets are
- * computed from shares of this agent's allocated budget. Guarantees the list
- * terminates with exactly one report-done (so the engine's spawn queue drains).
+ * Map an LLM's action list onto {@link AgentAction}[]. A buy resolves to a real
+ * x402 Venice-gateway URL ({@link veniceEndpoint}) for a capability the node is
+ * allowed, priced at the gateway's flat per-call fee ({@link venicePrice});
+ * sub-budgets are computed from shares of this agent's allocated budget.
+ * Guarantees the list terminates with exactly one report-done (so the engine's
+ * spawn queue drains).
  */
 export function mapAgentActions(
   raw: unknown,
   budget: RawAgentBudget,
-  capabilitiesBaseUrl: string = defaultCapabilitiesBaseUrl(),
-  callPrice: TokenAmount = coingeckoCallPrice(),
+  opts: MapAgentActionsOptions = {},
 ): AgentAction[] {
   if (!raw || typeof raw !== "object") {
     throw new ReasoningError("agent actions: expected an object");
@@ -647,6 +407,7 @@ export function mapAgentActions(
   if (!Array.isArray(list)) {
     throw new ReasoningError("agent actions: `actions` must be an array");
   }
+  const capabilitiesBaseUrl = opts.capabilitiesBaseUrl ?? defaultCapabilitiesBaseUrl();
 
   const out: AgentAction[] = [];
   for (const a of list) {
@@ -657,23 +418,30 @@ export function mapAgentActions(
         if (typeof action.name !== "string") {
           throw new ReasoningError("buy-capability: missing `name`");
         }
-        // The model picks the CoinGecko dataset (+ optional params); we compose
-        // the real, allowlisted proxy URL the x402 buyer will GET. An omitted or
-        // unknown dataset falls back to top markets (see buildCoingeckoPath).
-        const dataset = typeof action.dataset === "string" ? action.dataset : "coins-markets";
-        const query =
-          action.query && typeof action.query === "object"
-            ? (action.query as DatasetQuery)
-            : {};
-        // The proxy is a flat-fee metered service — the price is the seller's
-        // posted fee, NOT a model-chosen share (a fraction could fall below the
-        // fee and wrongly reject a payable call). The agent's real bound is its
-        // delegated budget cap, enforced on-chain and by the engine pre-flight.
+        // The model picks a Venice capability (+ a prompt); we resolve it to the
+        // real gateway URL the x402 buyer will GET, constrained to what this node
+        // is allowed. An unknown/disallowed kind is remapped (or the buy dropped).
+        const requested = VENICE_CAPABILITY_KINDS.includes(
+          action.capability as OrgCapability,
+        )
+          ? (action.capability as OrgCapability)
+          : "reasoning";
+        const kind = resolveCapabilityKind(requested, opts.allowedCapabilities);
+        if (!kind) break; // this node may buy no capability — drop the action
+        const prompt =
+          (typeof action.prompt === "string" && action.prompt.trim().length > 0
+            ? action.prompt.trim()
+            : undefined) ??
+          opts.fallbackPrompt ??
+          action.name;
+        // Flat metered fee per kind — NOT a model-chosen share (a fraction could
+        // fall below the fee and wrongly reject a payable call). The agent's real
+        // bound is its delegated budget cap, enforced on-chain and by the engine.
         out.push({
           type: "buy-capability",
           name: action.name,
-          endpoint: coingeckoEndpoint(capabilitiesBaseUrl, dataset, query),
-          price: callPrice,
+          endpoint: veniceEndpoint(capabilitiesBaseUrl, kind, prompt),
+          price: venicePrice(kind),
         });
         break;
       }
@@ -764,18 +532,24 @@ export function mapReport(
 
 // ─── Source compaction for the report prompt ─────────────────────────────────
 //
-// CoinGecko payloads are large: a full `coins/{id}` profile carries multi-language
-// descriptions, link/image blobs, exchange tickers, and per-currency price maps
-// (~60 currencies); `market_chart` returns hundreds of [timestamp, value] points.
-// Injecting several of these verbatim blows past the model's context window
-// (Venice: 131k tokens). We compact each payload to the fields a market report
-// actually cites — numbers — while keeping it REAL (no fabricated data): bulky
-// non-numeric fields are dropped, per-currency maps reduced to a few quote
-// currencies, long arrays capped, and chart series downsampled. A hard total
-// char budget is the final backstop so the prompt always fits.
+// Purchased payloads can be large: a Venice image capability returns a base64
+// data URL (hundreds of KB); a web-search answer carries a long citation set;
+// market-style payloads carry per-currency price maps and chart series. Injecting
+// several verbatim blows past the model's context window (Venice: 131k tokens),
+// and a base64 image is useless as a *text* source. We compact each payload to
+// the fields a report actually cites — numbers/prose — while keeping it REAL (no
+// fabricated data): bulky/binary fields are dropped, per-currency maps reduced to
+// a few quote currencies, long arrays capped, and chart series downsampled. A
+// hard total char budget is the final backstop so the prompt always fits.
 
-/** Bulky / non-numeric CoinGecko fields a market report never cites. */
+/** Bulky / binary / non-citable fields stripped before a payload is fed to the
+ * model (a base64 image, image blobs, descriptions, link sets, chart sparklines). */
 const DROP_SOURCE_KEYS: ReadonlySet<string> = new Set([
+  // Venice image data is a huge base64 data URL — never a text-report source (the
+  // image is rendered separately from the retained full payload, not summarized).
+  "imageDataUrl",
+  "images",
+  "b64_json",
   "image",
   "thumb",
   "small",
@@ -825,7 +599,7 @@ function isNumberPairArray(a: unknown[]): boolean {
 }
 
 /**
- * Recursively shrink a CoinGecko payload to the citable essentials. Pure and
+ * Recursively shrink a purchased payload to the citable essentials. Pure and
  * shape-agnostic: drops {@link DROP_SOURCE_KEYS}, reduces per-currency maps to
  * {@link KEEP_CURRENCIES}, caps arrays at {@link MAX_SOURCE_ARRAY}, downsamples
  * `[ts, value]` series to {@link MAX_CHART_POINTS}, and trims long strings.
@@ -872,6 +646,14 @@ export interface CompleteArgs {
   user: string;
   schema: unknown;
   schemaName: string;
+  /**
+   * Which model tier to run. The org design + report writing are the hard
+   * reasoning ("strong"); per-agent action planning is light grunt work ("fast").
+   * The transport maps tiers to concrete Venice model ids (a strong open model for
+   * design, a cheaper/faster one for agents) — the multi-model Venice split. A
+   * transport with a single pinned model ignores this. Default: "strong".
+   */
+  modelTier?: "strong" | "fast";
 }
 
 /** A JSON-schema-constrained completion that returns parsed JSON. */
@@ -912,16 +694,15 @@ const REPORT_SYSTEM =
 
 const ACTIONS_SYSTEM =
   "You are a specialist agent in AuthorityOS deciding your next moves for your subtask. Your options: " +
-  "(1) buy-capability — pull live market data through the institution's x402-gated CoinGecko proxy to " +
-  "close a gap in your subtask. Buy data SPECIFIC to the mission, not generic top markets: if the " +
-  "mission targets a SECTOR (AI, AI agents, gaming, DeFi, RWA, memes, …), use dataset coins-markets with " +
-  "query.category set to that sector; if it concerns NAMED coins, use simple-price/coin-detail with their " +
-  "ids. Reserve plain top markets / global / trending for genuinely market-wide questions. The `dataset` " +
-  "and `query` you pick decide what real data backs the final report — choose what directly answers your " +
-  "objective. x402 is merely HOW you pay on-chain; the `name` is a short product label, never the payment " +
-  'rail and never "x402". ' +
+  "(1) buy-capability — purchase ONE capability from the institution's x402-gated Venice gateway to close " +
+  "a gap: `reasoning` (a strong open model reasons over your prompt and returns a written answer), " +
+  "`web-search` (a current answer with cited web sources), or `image` (generate an illustration from your " +
+  "prompt). Only buy a capability you are ALLOWED (your instructions list them). Choose the `prompt` " +
+  "carefully and make it SPECIFIC to the mission and your objective — it is exactly what Venice receives, " +
+  "and what you buy becomes a cited source (or a rendered image) in the final artifact. x402 is merely HOW " +
+  'you pay on-chain; the `name` is a short product label, never the payment rail and never "x402". ' +
   "(2) spawn-subagent — redelegate part of your budget when the subtask deserves its own specialist. " +
-  "(3) report-done. Prefer 0–2 actions, then report done. Each proxy call costs a small flat fee drawn " +
+  "(3) report-done. Prefer 0–2 actions, then report done. Each gateway call costs a small flat fee drawn " +
   "from your delegated budget; redelegate conservatively as a fraction of that budget. " +
   "Reply only via the provided schema.";
 
@@ -950,6 +731,8 @@ export class StructuredReasoningAdapter implements ReasoningPort {
 
   async planOrg({ goal, budget }: PlanOrgInput): Promise<OrgGraph> {
     const raw = await this.llm.complete({
+      // Org design is the hard reasoning step — pin Venice's strongest model.
+      modelTier: "strong",
       system: ORG_SYSTEM,
       user: `Mission goal: ${goal}\nMission budget (opaque units): ${budget}\nDesign the org.`,
       schema: ORG_PLAN_SCHEMA,
@@ -963,6 +746,7 @@ export class StructuredReasoningAdapter implements ReasoningPort {
     objective,
     budget,
     missionGoal,
+    capabilities,
     dependencies,
   }: PlanAgentActionsInput): Promise<AgentAction[]> {
     // Thread upstream dependencies' findings in as context — so a downstream
@@ -975,18 +759,30 @@ export class StructuredReasoningAdapter implements ReasoningPort {
             .join("\n") +
           "\n"
         : "";
+    // The capabilities this node is allowed to buy (its OrgNode.capabilities);
+    // when unset, any of the three are fair game.
+    const allowed =
+      capabilities && capabilities.length > 0 ? capabilities : VENICE_CAPABILITY_KINDS;
     const raw = await this.llm.complete({
+      // Per-agent action planning is light grunt work — use the fast model.
+      modelTier: "fast",
       system: ACTIONS_SYSTEM,
       user:
         (missionGoal ? `Overall mission: ${missionGoal}\n` : "") +
         `You are the "${agentRole}".\nYour objective: ${objective}\n` +
         `Your delegated budget (opaque units): ${budget.allocated}\n` +
+        `Venice capabilities you may buy: ${allowed.join(", ")}.\n` +
         upstream +
-        "Decide your actions — buy data that directly answers the mission, not generic top markets.",
+        "Decide your actions — buy the capability that directly answers your objective and the mission.",
       schema: AGENT_ACTIONS_SCHEMA,
       schemaName: "agent_actions",
     });
-    return mapAgentActions(raw, budget, this.capabilitiesBaseUrl);
+    return mapAgentActions(raw, budget, {
+      capabilitiesBaseUrl: this.capabilitiesBaseUrl,
+      allowedCapabilities: capabilities,
+      // The gateway 400s on an empty prompt; default to the agent's objective.
+      fallbackPrompt: missionGoal ? `${objective} — for mission: ${missionGoal}` : objective,
+    });
   }
 
   async synthesizeReport({
@@ -994,12 +790,12 @@ export class StructuredReasoningAdapter implements ReasoningPort {
     sources,
   }: SynthesizeReportInput): Promise<SynthesizedReport> {
     // The purchased payloads ARE the prompt: each source is injected (as JSON)
-    // under its capabilityId so the model can only cite real purchases. CoinGecko
-    // payloads are large, so each is compacted to its citable numbers first
-    // ({@link compactSourceData}).
+    // under its capabilityId so the model can only cite real purchases. Payloads
+    // are compacted to their citable essentials first ({@link compactSourceData} —
+    // it also strips a Venice image's base64 data URL, which is no text source).
     //
-    // Dedup by payload: agents re-pull the same dataset (the seller's 60s cache
-    // returns byte-identical bytes) and the Manager's work products re-embed the
+    // Dedup by payload: agents re-buy the same capability and the Manager's work
+    // products re-embed the
     // specialists' purchases — so the same data arrives several times under
     // different capabilityIds. Feeding every copy wastes the context budget (each
     // duplicate shrinks the per-source cap and truncates the real data) and makes
@@ -1036,6 +832,8 @@ export class StructuredReasoningAdapter implements ReasoningPort {
       .join("\n\n");
 
     const raw = await this.llm.complete({
+      // The artifact's quality matters — write it with the strong model.
+      modelTier: "strong",
       system: REPORT_SYSTEM,
       user: `Mission goal: ${goal}\n\nSOURCES (purchased data):\n\n${sourcesBlock}\n\nWrite the report.`,
       schema: REPORT_SCHEMA,

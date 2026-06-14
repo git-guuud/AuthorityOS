@@ -12,8 +12,10 @@
  * Budgets are computed as fractions of the input so the plan scales with whatever
  * budget the mission was granted. NO Venice call happens here. The reasoning is
  * canned, but the capability `endpoint` it emits is REAL: it resolves to the
- * running x402 CoinGecko proxy via {@link coingeckoEndpoint}, so even the
- * deterministic demo path drives a genuine 402 → pay → settle round-trip.
+ * running x402 Venice gateway via {@link veniceEndpoint}, so even the
+ * deterministic demo path drives a genuine 402 → pay → settle round-trip — and it
+ * exercises two gateway endpoints (the Lead web-searches; the Writer buys an
+ * illustration), so the fund-free demo is multi-endpoint and illustrated.
  */
 
 import type { OrgGraph } from "@authorityos/shared";
@@ -26,9 +28,9 @@ import type {
   SynthesizedReport,
 } from "../../ports/index.js";
 import {
-  coingeckoCallPrice,
-  coingeckoEndpoint,
   defaultCapabilitiesBaseUrl,
+  veniceEndpoint,
+  venicePrice,
 } from "../reasoning/core.js";
 
 /** Percentage of a bigint-string amount, floored. */
@@ -69,10 +71,10 @@ export class MockReasoningAdapter implements ReasoningPort {
         {
           id: "synth",
           role: "Synthesis Writer",
-          objective: "Draft the launch brief from the Lead Analyst's findings.",
+          objective: "Draft the launch brief from the Lead Analyst's findings, with a cover illustration.",
           budget: pct(budget, 20n),
           dependsOn: ["lead"], // the real dependency edge — consumes the Lead's output
-          capabilities: ["reasoning"],
+          capabilities: ["reasoning", "image"],
         },
         {
           id: "risk",
@@ -100,22 +102,25 @@ export class MockReasoningAdapter implements ReasoningPort {
   async planAgentActions({
     agentRole,
     budget,
+    missionGoal,
     dependencies,
   }: PlanAgentActionsInput): Promise<AgentAction[]> {
-    // The Lead Analyst drives the interesting path: it buys premium live data via
-    // x402 (the engine then spawns Segment Specialists from what it found).
+    const goal = missionGoal ?? "the mission";
+
+    // The Lead Analyst drives the interesting path: it buys a Venice web search
+    // via x402 (the engine then spawns Segment Specialists from what it found —
+    // the mock web-search payload carries a 2-item citation set → 2 specialists).
     if (agentRole === "Lead Analyst") {
       return [
         {
           type: "buy-capability",
-          name: "CoinGecko — top gaming tokens",
-          // Pull the live "gaming" category through the x402 CoinGecko proxy.
-          endpoint: coingeckoEndpoint(this.capabilitiesBaseUrl, "coins-markets", {
-            category: "gaming",
-          }),
-          // The seller's flat per-call fee — the metered proxy charges the same
-          // regardless of dataset (bounded on-chain by the budget cap).
-          price: coingeckoCallPrice(),
+          name: "Venice web search — market landscape",
+          endpoint: veniceEndpoint(
+            this.capabilitiesBaseUrl,
+            "web-search",
+            `Map the competitive and market landscape for: ${goal}. List the key segments.`,
+          ),
+          price: venicePrice("web-search"),
         },
         {
           type: "report-done",
@@ -131,8 +136,12 @@ export class MockReasoningAdapter implements ReasoningPort {
       return [
         {
           type: "buy-capability",
-          name: "Bulk Market Archive (risk probe)",
-          endpoint: coingeckoEndpoint(this.capabilitiesBaseUrl, "global"),
+          name: "Venice reasoning — bulk risk probe",
+          endpoint: veniceEndpoint(
+            this.capabilitiesBaseUrl,
+            "reasoning",
+            `Stress-test the budget assumptions for: ${goal}.`,
+          ),
           // 1 unit over its whole allocation — only the cap can block this.
           price: (BigInt(budget.allocated) + 1n).toString(),
         },
@@ -141,13 +150,24 @@ export class MockReasoningAdapter implements ReasoningPort {
     }
 
     // The Synthesis Writer builds on its dependencies — proof the DAG threads
-    // upstream output downstream (it plans having SEEN the Lead's findings).
+    // upstream output downstream (it plans having SEEN the Lead's findings) — and
+    // buys a Venice IMAGE for the artifact's cover (the second gateway endpoint).
     if (agentRole === "Synthesis Writer") {
       const n = dependencies?.length ?? 0;
       return [
         {
+          type: "buy-capability",
+          name: "Venice image — cover illustration",
+          endpoint: veniceEndpoint(
+            this.capabilitiesBaseUrl,
+            "image",
+            `A clean, modern cover illustration for a brief about: ${goal}.`,
+          ),
+          price: venicePrice("image"),
+        },
+        {
           type: "report-done",
-          summary: `[MOCK] Brief drafted from ${n} upstream finding(s).`,
+          summary: `[MOCK] Brief drafted from ${n} upstream finding(s); cover illustration generated.`,
         },
       ];
     }

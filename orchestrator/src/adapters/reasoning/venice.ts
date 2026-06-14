@@ -27,7 +27,15 @@ import {
 export interface VeniceLLMOptions {
   apiKey?: string;
   baseUrl?: string;
+  /**
+   * Pin one model for ALL tiers (overrides the per-tier env split). Mostly for
+   * tests; production leaves it unset and uses the multi-model split below.
+   */
   model?: string;
+  /** Strong model for org design + report writing (`modelTier: "strong"`). */
+  strongModel?: string;
+  /** Cheaper/faster model for per-agent action planning (`modelTier: "fast"`). */
+  fastModel?: string;
   /** Injectable for tests; defaults to global fetch. */
   fetchImpl?: typeof fetch;
   /**
@@ -42,17 +50,40 @@ export interface VeniceLLMOptions {
 export class VeniceLLM implements StructuredLLM {
   constructor(private readonly opts: VeniceLLMOptions = {}) {}
 
+  /**
+   * The multi-model Venice split (a Venice-track point). Org design + report
+   * writing (`strong`) run the strongest open model; per-agent action planning
+   * (`fast`) runs a cheaper/faster one — so the institution thinks hard where it
+   * matters and stays cheap on grunt work. A single pinned `model`/`VENICE_MODEL`
+   * still works (it wins for every tier). Resolution per tier:
+   *   strong → strongModel | VENICE_PLAN_MODEL  → VENICE_MODEL → fast fallback
+   *   fast   → fastModel   | VENICE_AGENT_MODEL  → VENICE_MODEL → strong fallback
+   */
+  private modelFor(tier: CompleteArgs["modelTier"]): string | undefined {
+    if (this.opts.model) return this.opts.model;
+    const base = process.env.VENICE_MODEL?.trim() || undefined;
+    const strong =
+      this.opts.strongModel ?? process.env.VENICE_PLAN_MODEL?.trim() ?? base;
+    const fast =
+      this.opts.fastModel ?? process.env.VENICE_AGENT_MODEL?.trim() ?? base;
+    return tier === "fast" ? (fast ?? strong) : (strong ?? fast);
+  }
+
   async complete(args: CompleteArgs): Promise<unknown> {
     const apiKey = this.opts.apiKey ?? process.env.VENICE_API_KEY;
     const baseUrl =
       this.opts.baseUrl ?? process.env.VENICE_BASE_URL ?? "https://api.venice.ai/api/v1";
-    const model = this.opts.model ?? process.env.VENICE_MODEL;
+    const model = this.modelFor(args.modelTier);
     const doFetch = this.opts.fetchImpl ?? fetch;
     const timeoutMs =
       this.opts.timeoutMs ?? (Number(process.env.VENICE_TIMEOUT_MS) || 30_000);
 
     if (!apiKey) throw new ReasoningError("VENICE_API_KEY is not set");
-    if (!model) throw new ReasoningError("VENICE_MODEL is not set");
+    if (!model) {
+      throw new ReasoningError(
+        "no Venice model configured — set VENICE_MODEL (or VENICE_PLAN_MODEL + VENICE_AGENT_MODEL for the multi-model split)",
+      );
+    }
 
     // Some Venice-routed models (notably Qwen, the "Algo" backend) silently fall
     // back to `response_format: json_object` and then HTTP 400 unless the literal

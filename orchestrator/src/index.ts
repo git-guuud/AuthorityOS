@@ -31,18 +31,19 @@ const PAYMENT_TOKEN_ADDRESS = process.env.PAYMENT_TOKEN_ADDRESS ?? "";
  * engine collapses every mission to root → Manager → one buy → dissolve, with the
  * Manager as the sole buyer, so the redemption chain is exactly the browser-granted
  * ERC-7715 root permission (the account model the facilitator accepts). The Manager
- * buys one CoinGecko proxy call ($0.05). Off by default — the normal
+ * buys one Venice gateway reasoning call ($0.05). Off by default — the normal
  * multi-agent lifecycle is unchanged.
  */
 const SINGLE_HOP_PROOF = process.env.SINGLE_HOP_PROOF === "1";
-const PROOF_CAPABILITY_NAME = "CoinGecko market data";
+const PROOF_CAPABILITY_NAME = "Venice reasoning";
+const PROOF_PROMPT = "Summarize the current state of autonomous AI agents in one paragraph.";
 function singleHopProofOptions(): Pick<RunMissionOptions, "singleHopProof"> {
   if (!SINGLE_HOP_PROOF) return {};
   return {
     singleHopProof: {
       name: PROOF_CAPABILITY_NAME,
-      endpoint: capabilityEndpoint(defaultCapabilitiesBaseUrl(), PROOF_CAPABILITY_NAME),
-      price: "50000", // $0.05 USDC (6dp) — the proxy's flat per-call price
+      endpoint: capabilityEndpoint(defaultCapabilitiesBaseUrl(), PROOF_PROMPT),
+      price: "50000", // $0.05 USDC (6dp) — the gateway's reasoning per-call price
     },
   };
 }
@@ -61,7 +62,7 @@ function rogueBeatOptions(): Pick<RunMissionOptions, "rogueBeat"> {
   return {
     rogueBeat: {
       // A real seller URL for honesty — the blocked attempts never fetch it.
-      endpoint: capabilityEndpoint(defaultCapabilitiesBaseUrl(), PROOF_CAPABILITY_NAME),
+      endpoint: capabilityEndpoint(defaultCapabilitiesBaseUrl(), PROOF_PROMPT),
     },
   };
 }

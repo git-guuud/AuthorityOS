@@ -93,7 +93,7 @@ export interface PlanAgentActionsInput {
  */
 export interface ReportSource {
   capabilityId: string;
-  /** Capability display name, e.g. "CoinGecko market data". */
+  /** Capability display name, e.g. "Venice web search — market landscape". */
   name: string;
   /** Role of the agent that bought it. */
   buyerRole: string;
