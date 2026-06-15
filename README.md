@@ -3,12 +3,16 @@
 **Temporary AI institutions powered by programmable, on-chain authority.**
 
 A user grants a budget-capped spending mandate from their own MetaMask account. A
-Venice-driven Manager Agent designs a small organization, sub-delegating slices of
-that budget to specialist agents via real **ERC-7710** delegations. When an agent
-needs a paid capability it pays for it with **x402** — by _redeeming its delegation_,
-so the USDC moves from the user's account, bounded on-chain by every budget cap in
-the chain, and the agents themselves never hold a cent. The whole thing renders as a
-**live authority graph** that grows, spends, and dissolves.
+Venice-driven Manager Agent **designs an organization for the goal** — a graph of
+specialist agents with data dependencies, sub-teams it grows at runtime when it
+discovers it needs them, and review gates that can fire a misbehaving agent —
+sub-delegating slices of that budget via real **ERC-7710** delegations. When an
+agent needs a paid capability it pays for it with **x402** — by _redeeming its
+delegation_, so the USDC moves from the user's account, bounded on-chain by every
+budget cap in the chain, and the agents themselves never hold a cent. Agents even
+**hire each other** (a real agent-to-agent x402 settle along the org chart). The
+institution delivers a finished, **illustrated artifact**, then dissolves — rendered
+the whole way as a **live authority graph** that grows, spends, coordinates, and fades.
 
 > **What this actually demonstrates.** The load-bearing idea is a single primitive:
 > _give software a capped, revocable, on-chain spending mandate, and it can pay for
@@ -92,15 +96,23 @@ endpoint, gated, paid per request in USDC, no accounts or invoices.
 
 ### Venice AI — the reasoning brain (sponsor track)
 
-The Manager and each agent _reason_ about how to decompose a goal: how many
-specialists, what budget each gets, what to buy. Venice (OpenAI-compatible, with
-`response_format: json_schema`) drives this through **strict JSON schemas** so the LLM's
-output maps deterministically onto engine actions (`plan-org`, `buy-capability`,
-`spawn-subagent`, `report-done`) — nothing is hard-coded, but nothing is free-form
-either. The budget _math_ is done in our code (the LLM returns fractional shares;
-exact `TokenAmount`s are computed with bigint, no float drift), so the model never
-controls real money directly. The LLM is the only paid line item, billed off-chain to
-the Venice account; the on-chain USDC demo stays free on Base Sepolia.
+Venice is the **operating system for organizational design** here, not just a chat
+call. Given a goal + budget it returns a whole **org graph** — specialists, their
+`dependsOn` data dependencies (so a Writer builds on a Researcher), optional
+`spawnOnDiscovery` growth, and review `gate`s — which the engine validates (acyclic,
+budgets ≤ cap, capabilities allow-listed) and topologically executes. Each agent then
+reasons about its own next moves, mapped onto a closed action set: `buy-capability`,
+`spawn-subagent`, **`request-from-peer`** (ask a teammate for help at runtime), and
+`report-done`. Finally each agent **composes its deliverable** from what it bought +
+what it received, recursively, up to the Manager's final artifact. Everything goes
+through Venice (OpenAI-compatible, `response_format: json_schema`) under **strict JSON
+schemas** validated in code, with a deterministic fallback if a graph is unexecutable —
+nothing is hard-coded, but nothing is free-form either. We run a **multi-model split**:
+Venice's strongest open model for org design + artifact composition, a fast model for
+per-agent grunt work, an image model for media. The budget _math_ is done in our code
+(the LLM returns fractional shares; exact `TokenAmount`s computed with bigint, no float
+drift), so the model never controls real money directly. The LLM is the only paid line
+item, billed off-chain to the Venice account; the on-chain USDC demo stays free on Base Sepolia.
 
 ### Why `smart-accounts-kit`, not `delegation-toolkit`
 
@@ -128,16 +140,26 @@ signed grant so it can never be redeemed). See `STATUS.md` for the full decision
 1. GRANT     Browser: user requests an ERC-7715 permission → MetaMask upgrades the
              EOA to 7702 and signs a budget-capped grant (user's account → Manager).
 2. INGEST    Orchestrator stores the opaque permission context; that root edge is REAL.
-3. PLAN      Venice designs the org: a summary + 1–3 specialists (role, objective,
-             budget share). The Manager holds the full budget; specialists get subsets.
+3. PLAN      Venice designs the org GRAPH: specialists, their data dependencies, any
+             runtime-growth + review gates. The Manager holds the full budget; the
+             validated graph is executed in topological order (deps before dependents).
 4. DELEGATE  Each Manager→specialist edge is signed off-chain (ERC-7710), parent-chained
              onto the decoded 7715 root → one continuous authority path to the user's EOA.
+             A node may grow a sub-team at runtime via real re-delegation when it
+             discovers it needs one.
 5. BUY       An agent hits an x402 paywall. It redeems its delegation chain: the adapter
              upgrades every intermediate agent EOA (EIP-7702), mints a buyer→facilitator
              sub-hop, and hands the chain to the facilitator, which settles redeemDelegations.
              USDC moves from the user's EOA → the seller's payTo, capped at every hop.
-6. DISSOLVE  Every delegation is torn down (off-chain); agents fade. The institution
-             existed only for the mission.
+6. COORDINATE Agents hire each other: a node can request work from a peer at runtime, and
+             every finished specialist sells its work product to the Manager — each a real
+             inter-agent x402 settle along the org chart. A gate fires any agent that
+             breaches its budget caveat.
+7. DELIVER   The Manager composes the final illustrated artifact from the institution's
+             deliverables + purchased data; every claim/panel cites the capability (→ the
+             on-chain settle) it came from.
+8. DISSOLVE  Every delegation is torn down (off-chain); agents fade. The artifact and the
+             receipts remain — the institution existed only for the mission.
 ```
 
 Every step emits an `AuthorityEvent` over SSE; the web app folds them into the live
@@ -153,7 +175,7 @@ on the paying node; anything still mocked shows a clear "mocked" badge.
 │   web/       │ ◀──────────────── │  orchestrator/       │
 │  Next.js     │                   │  Express · agent loop │
 │  wagmi       │ ── POST /missions ▶│  EventBus (authority) │
-│  React Flow  │                   │  ports: reasoning ·   │
+│  SVG graph   │                   │  ports: reasoning ·   │
 └──────┬───────┘                   │  identity · delegation│
        │ ERC-7715 grant            │  · payment            │
        │ (MetaMask 7702 upgrade)   └─────┬─────────────┬────┘
@@ -227,7 +249,7 @@ SINGLE_HOP_PROOF=1 pnpm dev:orchestrator
 
 ```bash
 pnpm typecheck   # all packages
-pnpm test        # shared 2 · capabilities 7 · orchestrator 89 · web 35
+pnpm test        # 253 green — shared 2 · capabilities 33 · orchestrator 163 · web 55
 pnpm build       # tsc across the workspace
 ```
 
@@ -251,6 +273,20 @@ Each port is independently swappable mock ↔ real. Real delegation implies real
 
 ## Current state
 
+- ✅ **The org designs itself** — Venice returns an arbitrary org **graph** (specialists
+  with `dependsOn` data dependencies, `spawnOnDiscovery` runtime growth, review `gate`s);
+  the engine validates it (acyclic, budgets ≤ cap, capabilities allow-listed — with a
+  deterministic fallback) and executes it in topological order. A misbehaving model can
+  never crash a live mission.
+- ✅ **Agents coordinate, not just obey** — every finished specialist sells its work
+  product to the Manager, and an agent can **request work from a peer at runtime**
+  (a lateral interdependency the plan never anticipated) — each a real agent-to-agent
+  x402 settle along the org chart, bounded by the requester's budget-cap caveat. A
+  review gate fires any agent that breaches its cap; its authority provably stops working.
+- ✅ **The artifact is real and illustrated** — the mission ends with a goal-adaptive
+  deliverable (a report, a comic, an illustrated explainer…) Venice composes from the
+  actually-purchased payloads + its specialists' deliverables, with generated images
+  rendered inline; every claim/panel cites the capability (→ its on-chain settle tx).
 - ✅ **Single-hop live x402 settle is green** — browser ERC-7715 grant → orchestrator →
   Manager buys the seller's paywalled capability → EIP-7702 upgrade + Manager→facilitator
   sub-hop → facilitator settles `redeemDelegations`, moving real USDC on Base Sepolia
@@ -278,21 +314,30 @@ Per the project's discipline, the line is drawn explicitly:
   bridges that paid request to Venice's off-chain inference billing, spending our
   real Venice credits with our key (which never leaves the server). A failing/hung
   Venice degrades a paid request to a clear `502` envelope — never fabricated output.
-- **Real (the artifact):** the mission ends with a synthesized **research report** —
-  Venice writes it with the actually-purchased capability payloads injected as
-  sources, and every section cites the capability ids (→ the x402 settle txs) its
-  claims came from. The web renders it beside a **cost & authority ledger** where
-  every delegation and spend links to BaseScan. Under the mock reasoning provider
-  the report content is deterministic and labeled `[MOCK]`.
+- **Real (the artifact):** the mission ends with a goal-adaptive **deliverable** — a
+  report, a comic, an illustrated explainer — composed as open-ended `text`/`image`
+  blocks. Each agent composes its own deliverable from the payloads it bought + the
+  deliverables it received, recursively, up to the Manager's final artifact. Generated
+  **Venice images render inline** (cover + per-section), and every claim/panel cites the
+  capability ids (→ the x402 settle txs) it came from. The web renders it beside a **cost
+  & authority ledger** where every delegation and spend links to BaseScan. Under the mock
+  reasoning provider the content is deterministic and labeled `[MOCK]`.
 - **Real (agent-to-agent economy):** specialists **sell their work to each other**.
   Each finished specialist lists its work product (its findings + the data it bought)
   on the capability service's marketplace (`POST /agent-products`) behind a real x402
   paywall whose `payTo` is **the selling agent's own address**; the Manager buys every
   product through the same delegated-redemption path (chain still roots at the user's
   EOA, still bounded by the buyer's budget-cap caveat), so each settle moves USDC
-  *between agents* along the org chart. The report is assembled from these purchased
-  parts; inter-agent settles render as green money-pulses on the org edges and as
-  `agent-to-agent` lines in the ledger.
+  *between agents* along the org chart. The final artifact is assembled from these
+  purchased parts; inter-agent settles render as green money-pulses on the org edges
+  and as `agent-to-agent` lines in the ledger.
+- **Real (runtime interdependencies):** beyond the planned hierarchy, an agent can
+  **`request-from-peer`** mid-mission — asking a teammate the Manager never wired it to
+  for help it can't produce alone. The peer re-engages, the requester pays it via the
+  same inter-agent x402 settle, and a lateral **collaboration edge** forms at runtime
+  (rendered as a distinct arc: "↳ asked" → "✓ paid"). It's bounded by the requester's
+  budget-cap caveat just like any buy — so even unplanned coordination can't exceed the
+  mandate. This is the org wiring _itself_ up, not just executing a static plan.
 - **Mocked (default):** every port runs against a deterministic stub until you set its
   `*_PROVIDER=real`. Mocked transactions render a visible "mocked" badge in the UI.
 
